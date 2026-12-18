@@ -56,7 +56,38 @@ PLATFORM_SPECS: dict[str, tuple[FieldSpec, ...]] = {
         FieldSpec("wecom_aibot_id", "智能机器人 Bot ID", placeholder="aibxxxxxxxx"),
         FieldSpec("wecom_aibot_secret", "智能机器人 Secret", kind="secret", placeholder="机器人 Secret"),
         FieldSpec("wecom_redirect_uri", "OAuth 回调地址", placeholder="http://127.0.0.1:8000/api/auth/wecom/callback"),
+        FieldSpec(
+            "wecom_callback_token",
+            "接收消息 Token",
+            placeholder="企业微信「接收消息 → 设置 API 接收」里的 Token",
+            hint="配好 Token 与 EncodingAESKey 才能验证回调 URL，也才能在企业微信后台添加「企业可信IP」",
+        ),
+        FieldSpec(
+            "wecom_callback_aes_key",
+            "接收消息 EncodingAESKey",
+            kind="secret",
+            placeholder="43 位 EncodingAESKey",
+        ),
+        FieldSpec(
+            "wecom_mcp_api_key",
+            "MCP 消息能力 apikey",
+            kind="secret",
+            placeholder="企业微信「可使用权限 → 消息 → 查看使用方式」复制的 apikey",
+            hint="配置后发送走官方 MCP 的 message_send，消息以授权成员本人身份发出（不是机器人）。授权有效期 7 天，过期需重新复制",
+        ),
         FieldSpec("wecom_aibot_only", "仅用智能机器人", kind="bool", hint="未认证/个人测试企业只能走 aibot，不能启用回调和通讯录"),
+        FieldSpec(
+            "wecom_personal_enabled",
+            "启用本人身份通道",
+            kind="bool",
+            hint="需先在通道机上运行 wecom-bridge；未认证企业获得本人身份的唯一路径",
+        ),
+        FieldSpec(
+            "wecom_personal_base_url",
+            "通道桥地址",
+            placeholder="http://127.0.0.1:8790",
+        ),
+        FieldSpec("wecom_personal_token", "通道桥密钥", kind="secret"),
     ),
 }
 
@@ -122,7 +153,12 @@ def _required_missing(
     if not enabled:
         return []
     if platform == "wecom":
-        if bool(get("wecom_aibot_only")):
+        if bool(get("wecom_personal_enabled")):
+            needed = (
+                ("wecom_personal_base_url", "通道桥地址"),
+                ("wecom_personal_token", "通道桥密钥"),
+            )
+        elif bool(get("wecom_aibot_only")):
             needed = (("wecom_aibot_id", "智能机器人 Bot ID"), ("wecom_aibot_secret", "智能机器人 Secret"))
         else:
             needed = (("wecom_corp_id", "企业 CorpID"), ("wecom_secret", "应用 Secret"))
@@ -141,7 +177,11 @@ def _configured(platform: str, get: Callable[[str], Any]) -> bool:
         )
     corp = str(get("wecom_corp_id") or "").strip() and str(get("wecom_secret") or "").strip()
     aibot = str(get("wecom_aibot_id") or "").strip() and str(get("wecom_aibot_secret") or "").strip()
-    return bool(corp or aibot)
+    personal = (
+        str(get("wecom_personal_base_url") or "").strip()
+        and str(get("wecom_personal_token") or "").strip()
+    )
+    return bool(corp or aibot or personal)
 
 
 async def platform_config_payload(

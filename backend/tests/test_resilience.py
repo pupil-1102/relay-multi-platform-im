@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import httpx
 import pytest
 
 from backend.app.platform.base import PlatformError
@@ -63,3 +64,55 @@ async def test_rate_limiter_spaces_calls():
     await limiter.wait()
     await limiter.wait()
     assert time.monotonic() - start >= 0.045
+
+
+# --------------------------------------------------------------------------
+# P1-5: a bare TimeoutError used to escape the gate entirely.
+#
+# On 3.13 ``asyncio.TimeoutError is TimeoutError`` and ``str(TimeoutError())``
+# is "", so it reached the service layer as a failure with an EMPTY message.
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_bare_timeout_becomes_a_platform_error_with_a_message():
+    """P1-5 ①: ``once`` wraps a bare TimeoutError in an actionable error."""
+    gate = PlatformGate({"dingtalk": 0})
+
+    async def times_out():
+        raise TimeoutError()
+
+    with pytest.raises(PlatformError) as exc:
+        await gate.once("dingtalk", times_out)
+    assert exc.value.code == "dingtalk_timeout"
+    assert exc.value.retryable is True
+    assert exc.value.message, "the message must never be empty"
+    assert "超时" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_idempotent_call_retries_a_bare_timeout():
+    """P1-5 ②: a retryable timeout is retried before it surfaces."""
+    gate = PlatformGate({"dingtalk": 0})
+    calls = 0
+
+    async def flaky():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TimeoutError()
+        return "ok"
+
+    result = await gate.idempotent("dingtalk", flaky)
+    assert result == "ok"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_httpx_timeout_keeps_its_original_type():
+    """P1-5: httpx timeouts are not re-wrapped (no behaviour change there)."""
+    gate = PlatformGate({"feishu": 0})
+
+    async def times_out():
+        raise httpx.ConnectTimeout("boom")
+
+    with pytest.raises(httpx.ConnectTimeout):
+        await gate.once("feishu", times_out)

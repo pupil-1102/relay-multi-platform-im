@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileText, Loader2, Paperclip, Reply, Send, X } from "lucide-react";
 import { api } from "../api";
 import type { Message, Platform } from "../types";
-import { formatBytes, platformMeta, cn } from "../utils";
+import { formatBytes, platformMeta, platformMaxFileMb, cn } from "../utils";
 import { useToast } from "../Toast";
 import { PlatformBadge } from "./Primitives";
 
@@ -34,6 +34,10 @@ export function Composer({
     queryFn: () => api.contacts({ platform }),
   });
 
+  // Each adapter rejects anything over its own ceiling; keep the client
+  // validation identical so the UI never promises an upload that fails later.
+  const maxFileMb = platformMaxFileMb[platform];
+  const maxFileBytes = maxFileMb * 1024 * 1024;
   const options = useMemo(() => contacts.data?.items || [], [contacts.data]);
   useEffect(() => {
     if (!options.some((contact) => contact.id === contactId)) {
@@ -52,8 +56,8 @@ export function Composer({
           setBusy(false);
           return;
         }
-        if (file.size > 50 * 1024 * 1024) {
-          toast.push("文件不能超过 50MB", "error");
+        if (file.size > maxFileBytes) {
+          toast.push(`文件不能超过 ${maxFileMb}MB`, "error");
           setBusy(false);
           return;
         }
@@ -181,8 +185,8 @@ export function Composer({
         hidden
         onChange={(event) => {
           const selected = event.target.files?.[0] || null;
-          if (selected && selected.size > 50 * 1024 * 1024) {
-            toast.push("文件不能超过 50MB", "error");
+          if (selected && selected.size > maxFileBytes) {
+            toast.push(`文件不能超过 ${maxFileMb}MB`, "error");
             event.target.value = "";
             return;
           }

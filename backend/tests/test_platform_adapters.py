@@ -49,6 +49,11 @@ async def test_feishu_reply_update_and_download():
         reply = mock.post(
             "https://open.feishu.cn/open-apis/im/v1/messages/om_source/reply"
         ).mock(return_value=httpx.Response(200, json={"code": 0, "data": {"message_id": "om_reply"}}))
+        # R-12: completing a task now reads its current completed_at first,
+        # so the test must model the GET before asserting the PATCH body.
+        get = mock.get(
+            "https://open.feishu.cn/open-apis/task/v2/tasks/task_guid"
+        ).mock(return_value=httpx.Response(200, json={"code": 0, "data": {"task": {"guid": "task_guid", "completed_at": "0"}}}))
         patch = mock.patch(
             "https://open.feishu.cn/open-apis/task/v2/tasks/task_guid"
         ).mock(return_value=httpx.Response(200, json={"code": 0, "data": {"task": {"guid": "task_guid"}}}))
@@ -70,6 +75,7 @@ async def test_feishu_reply_update_and_download():
         patch_body = json.loads(patch.calls[0].request.content)
         assert patch_body["update_fields"] == ["completed_at"]
         assert patch_body["task"]["completed_at"].isdigit()
+        assert get.called
 
         data = await adapter.download_file(
             account("feishu"), SimpleNamespace(message_id="om_source", platform_file_key="file_key")
@@ -229,7 +235,15 @@ async def test_wecom_runner_replies_via_cached_frame(app):
     await runner.reply_in_conversation("msg-1", "好的")
 
     assert runner.client.calls[0][0] is frame
-    assert runner.client.calls[0][1]["text"]["content"] == "好的"
+    body = runner.client.calls[0][1]
+    # The aibot reply channel rejects {"msgtype":"text"} with errcode 40008; a
+    # finished stream is the accepted text shape (what SDK reply_stream builds).
+    # This assertion used to pin the broken shape, which is why the failure only
+    # showed up in production logs as "Reply ack error: errcode=40008".
+    assert body["msgtype"] == "stream"
+    assert body["stream"]["content"] == "好的"
+    assert body["stream"]["finish"] is True
+    assert body["stream"]["id"]
     assert runner.status["replies"] == 1
 
 

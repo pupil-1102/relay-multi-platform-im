@@ -71,8 +71,19 @@ def test_legacy_database_is_stamped_to_its_schema_and_upgraded(tmp_path: Path):
                 platform VARCHAR(20),
                 text TEXT
             );
+            -- Present in every pre-Alembic DB (initial schema). Later revisions
+            -- ALTER it, so the fixture must carry it or the replay cannot run.
+            CREATE TABLE unified_tasks (
+                id VARCHAR(32) PRIMARY KEY,
+                owner_id VARCHAR(32),
+                title VARCHAR(500) NOT NULL,
+                status VARCHAR(20) NOT NULL,
+                due_at DATETIME
+            );
             INSERT INTO users (id, email, display_name, is_placeholder)
             VALUES ('u1', 'legacy@example.com', '老用户', 0);
+            INSERT INTO unified_tasks (id, owner_id, title, status, due_at)
+            VALUES ('task1', 'u1', '旧待办', 'open', '2026-12-09 09:00:00');
             """
         )
         connection.commit()
@@ -96,12 +107,16 @@ def test_legacy_database_is_stamped_to_its_schema_and_upgraded(tmp_path: Path):
     try:
         tables = {row[0] for row in connection.execute("select name from sqlite_master where type='table'")}
         user_columns = {row[1] for row in connection.execute("pragma table_info(users)")}
+        task_columns = {row[1] for row in connection.execute("pragma table_info(unified_tasks)")}
         version = list(connection.execute("select version_num from alembic_version"))[0][0]
         email = list(connection.execute("select email from users"))
+        task = list(connection.execute("select id, title, due_at from unified_tasks"))
     finally:
         connection.close()
 
     assert {"platform_configs", "auto_reply_rules"} <= tables
     assert "password_hash" in user_columns
-    assert version == "e3f4a5b6c7d8"
+    assert version == "f5a7c9d1e3b2"
     assert email == [("legacy@example.com",)], "existing rows must survive the upgrade"
+    assert task == [("task1", "旧待办", "2026-12-09 09:00:00")], "existing tasks must survive the upgrade"
+    assert {"remind_before_minutes", "remind_at", "reminded_at", "remind_dismissed_at"} <= task_columns

@@ -20,7 +20,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     await websocket.accept()
     bus = websocket.app.state.bus
-    queue = await bus.subscribe()
+    # Owner-scoped subscription: only this user's events. In multi-user
+    # deployments a message Relay sent as user A bounces back through user B's
+    # Feishu mirror as an "inbound" row; before this, that event reached A as
+    # well and A got a "new message" toast for a message they had just sent.
+    queue = await bus.subscribe(owner_id=user_id)
     await websocket.send_json(
         {
             "type": "hello",

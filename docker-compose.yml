@@ -1,0 +1,71 @@
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: relay:latest
+    container_name: relay
+    restart: unless-stopped
+    # python is the container's PID 1 and never reaps grandchildren that were
+    # reparented to it (dws spawns a short-lived telemetry worker which becomes
+    # an orphan). Over 13h a few thousand such zombies filled the cgroup pids
+    # limit (4206), after which every fork — including ``dws auth login`` for
+    # the QR flow — failed with "pthread_create: Resource temporarily
+    # unavailable". docker-init is a real reaper: it collects those zombies.
+    init: true
+
+    ports:
+      # HOST:PORT on the left. Bind 127.0.0.1 to keep Relay private behind a
+      # reverse proxy; use "8000:8000" to expose it directly.
+      - "${RELAY_BIND:-0.0.0.0}:8000:8000"
+
+    env_file:
+      # Copy .env.example to .env and fill it in. Never commit .env.
+      - .env
+
+    environment:
+      # Container paths win over whatever .env says for local development.
+      # This block overrides .env, so every path here must match the Dockerfile
+      # (dws lands in /usr/local/bin, not /opt/dws).
+      HOST: "0.0.0.0"
+      DATA_DIR: /app/data
+      FILE_DIR: /app/data/files
+      FRONTEND_DIST: /app/frontend/dist
+      DINGTALK_DWS_COMMAND: /usr/local/bin/dws
+      DINGTALK_DWS_CONFIG_DIR: /app/.dws
+      # dws must not try the OS keychain: the container has none.
+      DINGTALK_DWS_DISABLE_KEYCHAIN: "true"
+      # dws also writes the encrypted OAuth token under $XDG_DATA_HOME
+      # ($HOME/.local/share/dws-cli by default). That path is NOT inside the
+      # dws volume, so a container rebuild used to log the CLI out silently.
+      # Point it into the persisted volume.
+      HOME: /app/.dws/home
+      # dws (Go CLI) spawns a short-lived telemetry worker (--_dws-telemetry-worker=1)
+      # on every invocation. When the CLI exits, that orphan is reparented to
+      # PID 1; with no init process it stayed as a zombie forever and the cgroup
+      # pids limit (4206) was exhausted after ~13h, making every fork fail.
+      # DO_NOT_TRACK stops the worker from being spawned at all; `init: true`
+      # above is the second line of defence (reaps any orphan).
+      DO_NOT_TRACK: "1"
+
+    volumes:
+      # SQLite is WAL mode: the -wal and -shm sidecars live beside the main
+      # file, so the whole directory must be one volume. Never mount a single
+      # .db file.
+      - relay_data:/app/data
+      # The dws login state must survive a container rebuild, or every restart
+      # needs a fresh QR authorisation. dws stores both its profile metadata
+      # (DWS_CONFIG_DIR) and its encrypted token ($HOME/.local/share/dws-cli);
+      # HOME is pointed inside this volume above so both are persisted.
+      - relay_dws:/app/.dws
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  relay_data:
+  relay_dws:

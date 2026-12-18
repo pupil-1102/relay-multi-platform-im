@@ -1,0 +1,11 @@
+# wecom-bridge runtime dependencies.
+#
+# Everything here is already installed in the repository .venv; this bridge was
+# implemented without adding any new pip package. Persistence uses only the
+# standard library (sqlite3), HTTP serving uses uvicorn+fastapi, tests use
+# pytest + httpx (via fastapi.testclient).
+fastapi>=0.110,<1.0
+uvicorn>=0.29,<1.0
+pydantic>=2.6,<3.0
+httpx>=0.27,<1.0
+pytest>=8.0,<9.0

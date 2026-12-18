@@ -34,7 +34,9 @@ class FakeFeishu:
         self.download_error = download_error
         self.downloads: list[tuple[str, str, str]] = []
 
-    async def list_user_chat_messages(self, account: AccountContext, chat_id: str) -> list[dict]:
+    async def list_user_chat_messages(
+        self, account: AccountContext, chat_id: str, **kwargs
+    ) -> list[dict]:
         return [self.message]
 
     async def download_message_resource(
@@ -112,9 +114,12 @@ async def mirror_for(message: dict, error: PlatformError) -> AsyncIterator[tuple
 async def test_feishu_folder_message_is_kept_with_a_readable_label():
     async with mirror_for(
         _folder_message(),
+        # R-07/T-1: use a code the REAL FeishuAdapter produces after parsing a
+        # 234043 JSON error body. The old "feishu_234043" fake never occurred
+        # in production and made a too-broad except look correct.
         PlatformError("飞书资源下载失败: 234043 Unsupported message type", code="feishu_234043"),
     ) as (db, adapter, mirror, account):
-        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "郑会润"}, "oc_chat_1")
+        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "测试乙"}, "oc_chat_1")
         async with db.session() as session:
             row = (await session.execute(select(Message))).scalar_one()
         assert row.content_type == "folder"
@@ -122,6 +127,13 @@ async def test_feishu_folder_message_is_kept_with_a_readable_label():
         assert "飞书接口不支持下载文件夹" in row.text
         assert row.platform_msg_id == "om_folder_1"
         assert adapter.downloads == [("om_folder_1", "file_v3_folder", "file")]
+        # R-07: a definitive "unsupported" folder must not leave a PENDING
+        # attachment that would retry forever.
+        async with db.session() as session:
+            from backend.app.models import FileRecord
+
+            files = (await session.execute(select(FileRecord))).scalars().all()
+        assert files == []
 
 
 @pytest.mark.asyncio
@@ -138,6 +150,7 @@ async def test_demo_mode_still_sends_feishu_files_in_a_direct_chat():
     )
     db = Database(settings)
     await db.init()
+    adapter = MockAdapter("feishu")
     try:
         async with db.session() as session:
             owner = User(display_name="演示用户")
@@ -146,7 +159,7 @@ async def test_demo_mode_still_sends_feishu_files_in_a_direct_chat():
             payload = await send_file(
                 session,
                 settings=settings,
-                adapters=AdapterRegistry({"feishu": MockAdapter("feishu")}, demo_mode=True),
+                adapters=AdapterRegistry({"feishu": adapter}, demo_mode=True),
                 bus=EventBus(),
                 owner=owner,
                 platform="feishu",
@@ -158,6 +171,9 @@ async def test_demo_mode_still_sends_feishu_files_in_a_direct_chat():
                 chat_type="direct",
             )
         assert payload["delivery_status"] == "sent"
+        # T-2: MockAdapter.send_file used to ignore as_user and always succeed,
+        # so asserting only "sent" was a false positive. Pin the bot identity.
+        assert adapter.outbox[-1]["as_user"] is False
     finally:
         await db.dispose()
         shutil.rmtree(root, ignore_errors=True)
@@ -201,7 +217,7 @@ async def test_feishu_direct_chat_file_send_infers_the_operator_identity():
                     direction=Direction.INBOUND,
                     platform_chat_id="oc_direct_chat",
                     chat_type="direct",
-                    sender_name="郑会润",
+                    sender_name="测试乙",
                     content_type="text",
                     text="发个文件给我",
                     delivery_status="received",
@@ -245,17 +261,36 @@ async def test_feishu_mirror_skips_the_caption_it_sent_with_a_file():
         mirror,
         account,
     ):
+        # T-3 positive control: without the marker the same outbound mirror
+        # message MUST be ingested, otherwise "rows == []" is a vacuous assert.
+        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "测试乙"}, "oc_chat_1")
         async with db.session() as session:
+            rows = (await session.execute(select(Message))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].direction == "outbound"
+        assert rows[0].platform_msg_id == "om_caption_1"
+
+        # Now a second mirror instance with an empty DB and the owner-scoped
+        # marker must skip it. (Use a fresh scratch DB to avoid dedupe.)
+    async with mirror_for(message, PlatformError("boom", code="feishu_resource_download")) as (
+        db,
+        _adapter,
+        mirror,
+        account,
+    ):
+        async with db.session() as session:
+            from backend.app.services.send import sent_marker
+
             session.add(
                 ProcessedEvent(
                     platform="feishu",
-                    event_id="sent:om_caption_1",
+                    event_id=sent_marker(mirror._owner_id, "om_caption_1"),
                     event_type="outbound_text",
                     outcome="sent",
                 )
             )
             await session.commit()
-        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "郑会润"}, "oc_chat_1")
+        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "测试乙"}, "oc_chat_1")
         async with db.session() as session:
             rows = (await session.execute(select(Message))).scalars().all()
         assert rows == []
@@ -277,7 +312,7 @@ async def test_feishu_unknown_message_type_gets_a_readable_placeholder():
         mirror,
         account,
     ):
-        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "郑会润"}, "oc_chat_1")
+        await mirror._sync_chat(account, {"chat_id": "oc_chat_1", "name": "测试乙"}, "oc_chat_1")
         async with db.session() as session:
             row = (await session.execute(select(Message))).scalar_one()
         assert row.text == "[卡片消息]"

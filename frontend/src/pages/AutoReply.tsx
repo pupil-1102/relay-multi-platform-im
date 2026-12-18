@@ -9,6 +9,7 @@ import {
   Plus,
   Sparkles,
   Trash2,
+  TriangleAlert,
   Upload,
   X,
   Zap,
@@ -66,6 +67,9 @@ export function AutoReplyPage() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  /** P2-4：删除确认走站点 Modal，不再用浏览器原生 window.confirm。 */
+  const [deleteTarget, setDeleteTarget] = useState<AutoReplyRule | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const rulesQuery = useQuery({ queryKey: ["auto-reply"], queryFn: api.autoReplyRules });
   const logQuery = useQuery({ queryKey: ["auto-reply-log"], queryFn: api.autoReplyLog });
@@ -157,16 +161,20 @@ export function AutoReplyPage() {
     }
   };
 
-  const remove = async (rule: AutoReplyRule) => {
-    if (!window.confirm(`删除规则「${rule.name}」？`)) return;
-    setBusy(rule.id);
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setBusy(deleteTarget.id);
     try {
-      await api.deleteAutoReplyRule(rule.id);
-      toast.push("规则已删除", "info");
+      await api.deleteAutoReplyRule(deleteTarget.id);
+      toast.push("规则已删除", "success");
+      setDeleteTarget(null);
       await refresh();
     } catch (error) {
+      // 失败时保留确认弹层，用户可以直接重试或取消；错误原因用 toast 明确告知。
       toast.push(error instanceof Error ? error.message : "删除失败", "error");
     } finally {
+      setDeleting(false);
       setBusy(null);
     }
   };
@@ -269,7 +277,13 @@ export function AutoReplyPage() {
               <button className="icon-button" onClick={() => setDraft(draftFrom(rule))} title="编辑">
                 <Pencil size={15} />
               </button>
-              <button className="icon-button" onClick={() => void remove(rule)} title="删除">
+              <button
+                className="icon-button"
+                onClick={() => setDeleteTarget(rule)}
+                title="删除"
+                aria-label={`删除规则 ${rule.name}`}
+                disabled={deleting}
+              >
                 <Trash2 size={15} />
               </button>
             </div>
@@ -456,6 +470,61 @@ export function AutoReplyPage() {
           </div>
         </Modal>
       )}
+
+      {/* P2-4：删除规则二次确认（站点 Modal，替代原生 window.confirm）。 */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (deleting) return;
+          setDeleteTarget(null);
+        }}
+        title="删除自动回复规则"
+        subtitle={deleteTarget ? `规则：${deleteTarget.name}` : undefined}
+        footer={
+          <>
+            <button
+              className="button ghost"
+              onClick={() => setDeleteTarget(null)}
+              disabled={deleting}
+            >
+              取消
+            </button>
+            <button
+              className="button danger"
+              onClick={() => void confirmDelete()}
+              disabled={deleting}
+            >
+              {deleting ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />}
+              确认删除
+            </button>
+          </>
+        }
+      >
+        <div className="danger-note" role="alert">
+          <TriangleAlert size={16} />
+          <div>
+            <strong>删除后不可恢复，该规则将不再参与自动回复匹配。</strong>
+            <p>已发送的自动回复记录会保留；如果只是暂时不想触发，可以把规则开关关掉。</p>
+          </div>
+        </div>
+        {deleteTarget && (
+          <div className="delete-summary">
+            <span className="delete-summary-tags">
+              {deleteTarget.platform ? (
+                <PlatformBadge platform={deleteTarget.platform} compact />
+              ) : (
+                <span>全部平台</span>
+              )}
+              <span>
+                {deleteTarget.match_type === "keyword"
+                  ? `关键词：${deleteTarget.keywords || "未填写"}`
+                  : "匹配全部消息（兜底）"}
+              </span>
+            </span>
+            <span>已触发 {deleteTarget.hit_count} 次</span>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

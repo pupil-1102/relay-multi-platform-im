@@ -105,6 +105,20 @@ export function TasksPage() {
 
   const platformOptions = useMemo(() => ["", "feishu", "dingtalk", "wecom"], []);
 
+  /**
+   * P2-3：待办不能凭空创建，必须从一条消息转过来。之前这里只 `navigate("/")`，
+   * 用户到收件箱后没有任何指引，看起来像「点了没反应」。
+   *
+   * 现在：
+   * - 先用 toast 说明下一步该做什么（选一条消息 → 转为待办 / 智能提取）；
+   * - 跳转时带 `?pick=task`，收件箱后续可识别该参数并显示一次性引导条
+   *   （Inbox.tsx 目前忽略未知参数，不影响任何现有行为）。
+   */
+  const createFromMessage = () => {
+    toast.push("请在收件箱选择一条消息，点击「转为待办」或「智能提取」创建任务", "info");
+    navigate("/?pick=task");
+  };
+
   return (
     <div className="page tasks-page">
       <header className="page-head">
@@ -119,7 +133,11 @@ export function TasksPage() {
           <p>消息转成的行动项、平台任务，以及跨平台同步状态都在这里。</p>
         </div>
         <div className="page-actions">
-          <button className="button secondary" onClick={() => navigate("/")}>
+          <button
+            className="button secondary"
+            onClick={createFromMessage}
+            title="前往收件箱，从一条消息创建待办"
+          >
             <Plus size={15} /> 从消息创建
           </button>
         </div>
@@ -207,7 +225,7 @@ export function TasksPage() {
             description="去收件箱选一条消息，点“转为待办”即可创建。"
             icon={<ClipboardList size={26} />}
             action={
-              <button className="button primary" onClick={() => navigate("/")}>
+              <button className="button primary" onClick={createFromMessage}>
                 去收件箱
               </button>
             }

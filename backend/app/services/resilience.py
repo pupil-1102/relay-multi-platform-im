@@ -50,7 +50,13 @@ class PlatformGate:
                 or {
                     "feishu": 0.08,
                     "dingtalk": 0.20,
+                    # The official WeCom app API is tightly rate limited.
                     "wecom": 2.50,
+                    # The personal bridge is a local HTTP call, not a platform
+                    # API, so it must NOT inherit the 2.5s app-API interval:
+                    # polling 30 conversations at 2.5s per call would take 75s
+                    # per cycle. Keep this key separate.
+                    "wecom_personal": 0.15,
                 }
             ).items()
         }
@@ -80,9 +86,22 @@ class PlatformGate:
                     attempts,
                 )
                 await asyncio.sleep(delay)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+            except (httpx.TimeoutException, httpx.TransportError, TimeoutError) as exc:
                 last_error = exc
                 if not retry or attempt == attempts - 1:
+                    # ``str(TimeoutError()) == ""`` on 3.13, so a bare timeout
+                    # used to reach the service layer as an EMPTY error message
+                    # (the UI showed a failure with no reason). Wrap it in a
+                    # PlatformError with a real message; httpx exceptions keep
+                    # their existing behaviour.
+                    if isinstance(exc, TimeoutError) and not isinstance(
+                        exc, httpx.TimeoutException
+                    ):
+                        raise PlatformError(
+                            f"{platform} 调用超时",
+                            code=f"{platform}_timeout",
+                            retryable=True,
+                        ) from exc
                     raise
                 await asyncio.sleep(0.4 * (2**attempt))
         raise last_error or RuntimeError("platform call failed")

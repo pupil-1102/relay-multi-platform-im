@@ -1,0 +1,11 @@
+# Runtime data created by the sidecar (SQLite registry + mock state).
+data/
+
+# Python / pytest scratch inside the package.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm

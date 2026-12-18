@@ -29,7 +29,9 @@ function fileIcon(mime: string) {
 
 export function FilesPage() {
   const navigate = useNavigate();
-  const [tab, setTab] = useState<"recent" | "all">("recent");
+  // 默认落在「全部文件」：新部署里通常还没有任何文件被打开过，默认「最近打开」
+  // 会得到 0 条的结果，让用户误以为文件页是空的（P1-1）。
+  const [tab, setTab] = useState<"recent" | "all">("all");
   const [q, setQ] = useState("");
   const [platform, setPlatform] = useState<"" | Platform>("");
   const [preview, setPreview] = useState<FileItem | null>(null);
@@ -46,6 +48,29 @@ export function FilesPage() {
 
   const items = filesQuery.data?.items || [];
   const totalSize = items.reduce((sum, file) => sum + file.size_bytes, 0);
+  const needle = q.trim();
+  const hasFilter = Boolean(needle || platform);
+  // 空态文案区分三种情况：「最近打开」没有打开记录、全部文件确实没有收到、
+  // 以及搜索/筛选没有命中 —— 三者的下一步动作完全不同。
+  const emptyCopy =
+    tab === "recent"
+      ? {
+          title: "还没有打开过的文件",
+          description: "在消息流或文件列表里点开一个附件，它会按最近打开时间出现在这里。",
+        }
+      : hasFilter
+        ? {
+            title: needle ? `没有找到匹配「${needle}」的文件` : "当前筛选下没有文件",
+            description: "换个搜索词或平台筛选再试试。",
+          }
+        : {
+            title: "还没有收到文件",
+            description: "机器人收到带附件的消息后，文件会自动汇总到这里。",
+          };
+  const clearFilters = () => {
+    setQ("");
+    setPlatform("");
+  };
 
   return (
     <div className="page files-page">
@@ -58,7 +83,7 @@ export function FilesPage() {
             </span>
           </div>
           <h1>文件</h1>
-          <p>三个平台里打开过的文件集中在这里，随时回到原消息看上下文。</p>
+          <p>三个平台里收到的文件集中在这里；打开过的文件会按最近打开时间排在「最近打开」里。</p>
         </div>
       </header>
 
@@ -125,13 +150,20 @@ export function FilesPage() {
       {!filesQuery.isLoading && items.length === 0 && (
         <div className="card">
           <EmptyState
-            title={tab === "recent" ? "还没有打开过的文件" : "没有找到文件"}
-            description={
-              tab === "recent"
-                ? "在消息流里点开一个附件，它会自动出现在这里。"
-                : "换个搜索词或平台筛选再试试。"
-            }
+            title={emptyCopy.title}
+            description={emptyCopy.description}
             icon={<FilesIcon size={26} />}
+            action={
+              tab === "recent" ? (
+                <button className="button secondary small" onClick={() => setTab("all")}>
+                  查看全部文件
+                </button>
+              ) : hasFilter ? (
+                <button className="button secondary small" onClick={clearFilters}>
+                  清除搜索与筛选
+                </button>
+              ) : undefined
+            }
           />
         </div>
       )}
@@ -155,7 +187,13 @@ export function FilesPage() {
                   <strong>{file.filename}</strong>
                   <span>
                     {file.sender_name ? `${file.sender_name} · ` : ""}
-                    {file.message_text ? clipText(file.message_text, 42) : file.opened ? `打开 ${file.open_count} 次` : "尚未打开"}
+                    {file.message_text ? clipText(file.message_text, 42) : "附件消息"}
+                  </span>
+                  {/* P2-5：每行都可见「打开状态」——最近打开时间/次数，或明确提示尚未打开。 */}
+                  <span>
+                    {file.opened
+                      ? `最近打开 ${formatDateTime(file.last_opened_at)} · 打开 ${file.open_count} 次`
+                      : "尚未打开过"}
                   </span>
                 </span>
               </button>

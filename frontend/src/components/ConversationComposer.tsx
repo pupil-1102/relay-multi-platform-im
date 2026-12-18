@@ -4,7 +4,7 @@ import { AtSign, FileText, Loader2, Paperclip, Reply, Send, Smile, X } from "luc
 import { api } from "../api";
 import { useAuth } from "../AuthContext";
 import type { Conversation, Message } from "../types";
-import { formatBytes } from "../utils";
+import { formatBytes, platformMaxFileMb } from "../utils";
 import { useToast } from "../Toast";
 import { PlatformBadge } from "./Primitives";
 
@@ -13,6 +13,22 @@ const EMOJIS = [
   "👍", "👏", "🙏", "🤝", "💪", "👌", "🎉", "🔥", "✅", "❤️",
   "🚀", "💡", "📌", "😭", "😴", "🤯", "😇", "🤗", "👀", "🙌",
 ];
+
+// 输入框随内容自动增高：一行时保持紧凑，超过上限才出现内部滚动。
+const MIN_TEXTAREA_HEIGHT = 30;
+const MAX_TEXTAREA_HEIGHT = 168;
+
+function autoSizeTextarea(input: HTMLTextAreaElement | null) {
+  if (!input) return;
+  // 先塌缩到 auto 再量 scrollHeight，否则删字时高度只增不减。
+  input.style.height = "auto";
+  const next = Math.min(
+    Math.max(input.scrollHeight, MIN_TEXTAREA_HEIGHT),
+    MAX_TEXTAREA_HEIGHT,
+  );
+  input.style.height = `${next}px`;
+  input.style.overflowY = input.scrollHeight > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
+}
 
 
 export function ConversationComposer({
@@ -37,10 +53,27 @@ export function ConversationComposer({
   const toast = useToast();
   const queryClient = useQueryClient();
   const { me } = useAuth();
+  // Each adapter has its own upload ceiling; match it exactly so the UI never
+  // accepts a file the backend will reject after sending.
+  const maxFileMb = platformMaxFileMb[conversation.platform];
+  const maxFileBytes = maxFileMb * 1024 * 1024;
 
+  // Read once and cache across composers. Anything unknown falls back to
+  // "off", so a slow or failing status call can never change how the shared
+  // composer behaves for Feishu / DingTalk.
+  const platformStatus = useQuery({
+    queryKey: ["platform-status"],
+    queryFn: api.platformStatus,
+    staleTime: 60_000,
+  });
+  const wecomPersonal =
+    platformStatus.data?.settings?.wecom_personal_enabled === true;
+  const wecomMcp = platformStatus.data?.settings?.wecom_mcp_enabled === true;
   const canMention =
     conversation.chat_type === "group" &&
-    (conversation.platform === "feishu" || conversation.platform === "dingtalk");
+    (conversation.platform === "feishu" ||
+      conversation.platform === "dingtalk" ||
+      (conversation.platform === "wecom" && wecomPersonal));
   const ownHandle = me?.accounts.find((account) => account.platform === conversation.platform)?.platform_user_id;
   const membersQuery = useQuery({
     queryKey: ["conversation-members", conversation.id],
@@ -59,6 +92,11 @@ export function ConversationComposer({
     setShowMentions(false);
     if (fileInput.current) fileInput.current.value = "";
   }, [conversation.id]);
+
+  // 弹性高度：每次文本变化或切换会话后重新测量（含清空发送后回落到单行）。
+  useEffect(() => {
+    autoSizeTextarea(textareaRef.current);
+  }, [text, conversation.id]);
 
   const insertAtCursor = (value: string) => {
     const input = textareaRef.current;
@@ -96,8 +134,8 @@ export function ConversationComposer({
           toast.push("文件发送暂不支持引用回复", "info");
           return;
         }
-        if (file.size > 50 * 1024 * 1024) {
-          toast.push("文件不能超过 50MB", "error");
+        if (file.size > maxFileBytes) {
+          toast.push(`文件不能超过 ${maxFileMb}MB`, "error");
           return;
         }
         const form = new FormData();
@@ -112,6 +150,13 @@ export function ConversationComposer({
           client_msg_id: `web-${Date.now()}-${Math.random().toString(16).slice(2)}`,
           mentions: mentions.length ? mentions : undefined,
         });
+      }
+      // The backend now returns 502 for a failed delivery, but keep a client
+      // side guard too: a 200 with delivery_status!="sent" must never produce
+      // a success toast while the list shows a failed bubble.
+      if (payload.delivery_status !== "sent") {
+        toast.push(payload.error || "发送失败", "error");
+        return;
       }
       setText("");
       setFile(null);
@@ -170,11 +215,16 @@ export function ConversationComposer({
         </div>
       )}
 
-      {conversation.platform === "wecom" && conversation.chat_type === "group" && (
-        <div className="composer-platform-note">
-          企业微信 aibot 群聊仅接收 @机器人 文本；群图片/文件请发机器人单聊。
-        </div>
-      )}
+      {conversation.platform === "wecom" &&
+        !wecomPersonal && (
+          <div className="composer-platform-note">
+            {wecomMcp
+              ? "企业微信文本以本人身份（MCP）发出；图片/文件只能由智能机器人或自建应用发出（非本人身份）。"
+              : "企业微信消息由自建应用或智能机器人身份发出。"}
+            {conversation.chat_type === "group" &&
+              " 群聊的图片/文件由智能机器人发出，需要机器人在群内并已在该群有过互动。"}
+          </div>
+        )}
 
       <div className="chat-composer-box">
         <div className="composer-actions">
@@ -280,7 +330,8 @@ export function ConversationComposer({
           value={text}
           onChange={(event) => setText(event.target.value)}
           placeholder={`发消息到 ${conversation.title}…`}
-          rows={2}
+          rows={1}
+          aria-label="消息内容"
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
@@ -317,8 +368,8 @@ export function ConversationComposer({
         hidden
         onChange={(event) => {
           const selected = event.target.files?.[0] || null;
-          if (selected && selected.size > 50 * 1024 * 1024) {
-            toast.push("文件不能超过 50MB", "error");
+          if (selected && selected.size > maxFileBytes) {
+            toast.push(`文件不能超过 ${maxFileMb}MB`, "error");
             event.target.value = "";
             return;
           }

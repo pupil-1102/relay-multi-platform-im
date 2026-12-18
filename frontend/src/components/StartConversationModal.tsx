@@ -9,8 +9,54 @@ import { useToast } from "../Toast";
 import { Modal } from "./Modal";
 import { Avatar, PlatformBadge } from "./Primitives";
 
+/**
+ * Per-platform copy. The backend only validates Feishu receive ids
+ * (`_validate_start_handle` returns early for every other platform), so the
+ * client must not impose Feishu-shaped rules on DingTalk / WeCom either.
+ */
+const platformCopy: Record<
+  Platform,
+  {
+    /** Modal subtitle, phrased per platform. */
+    subtitle: string;
+    /** Placeholder for the manual (external contact) handle input. */
+    handlePlaceholder: string;
+    /** Helper above the manual handle input. */
+    manualHint: string;
+    /** Hint shown while a manual handle is typed (optional). */
+    typingHint: string;
+    /** Empty-state explanation for the contact list. */
+    emptyHint: string;
+  }
+> = {
+  feishu: {
+    subtitle: "以你本人的飞书身份，发起 1:1 私聊",
+    handlePlaceholder: "ou_xxx、name@example.com 或 11 位手机号",
+    manualHint: "手机号/邮箱仅能解析本企业通讯录用户；外部联系人请填飞书 open_id",
+    typingHint: "手机号/邮箱会先在飞书通讯录解析；外部联系人查不到时请改用 open_id。",
+    emptyHint:
+      "请让企业管理员把联系人加入应用可用范围，或配置飞书通讯录数据权限后点击「同步通讯录」。",
+  },
+  dingtalk: {
+    subtitle: "以你本人的钉钉身份，发起 1:1 私聊",
+    handlePlaceholder: "钉钉 userId 或会话 ID",
+    manualHint: "外部联系人请填对方钉钉 userId；填写显示名称可自动解析已有会话",
+    typingHint: "钉钉会按此标识或上面的显示名称查找会话后发送。",
+    emptyHint:
+      "请先在「平台配置」页完成钉钉 dws 扫码授权，并让管理员把联系人纳入通讯录可见范围后点击「同步通讯录」。",
+  },
+  wecom: {
+    subtitle: "以你本人的企业微信身份，发起 1:1 私聊",
+    handlePlaceholder: "企业微信用户 ID",
+    manualHint: "外部联系人请填对方企业微信用户 ID",
+    typingHint: "企业微信会按此标识查找会话后发送。",
+    emptyHint: "请确认企业微信通道连接正常后点击「同步通讯录」。",
+  },
+};
+
 function manualHandleError(platform: Platform, value: string): string {
   const handle = value.trim();
+  // Only Feishu has a shape requirement on the backend; leave the rest to it.
   if (!handle || platform !== "feishu") return "";
   const digits = handle.replace(/\D/g, "");
   const valid =
@@ -38,7 +84,9 @@ export function StartConversationModal({
   const [contactId, setContactId] = useState("");
   const [manualOpenId, setManualOpenId] = useState("");
   const [manualName, setManualName] = useState("");
-  const [text, setText] = useState(`你好，我是${me?.user.display_name || "我"}。`);
+  // P3-2：不再预填「你好，我是管理员。」，首条消息由用户自己输入（placeholder 引导）；
+  // 空文本在提交与按钮禁用两处都被拦截，不会发出空消息。
+  const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [formError, setFormError] = useState("");
@@ -66,16 +114,29 @@ export function StartConversationModal({
   const selected = options.find((contact) => contact.id === contactId) || null;
   const selectedHandle = selected?.platforms.find((item) => item.platform === platform)?.handle;
   const manualError = manualHandleError(platform, manualOpenId);
+  const copy = platformCopy[platform];
 
   const sync = async () => {
     setSyncing(true);
     try {
       const result = await api.syncContacts(platform);
       await queryClient.invalidateQueries({ queryKey: ["contacts"] });
-      toast.push(
-        result.synced > 0 ? `已同步 ${result.synced} 位联系人` : "没有同步到新联系人，请检查通讯录权限范围",
-        result.synced > 0 ? "success" : "info",
-      );
+      // Say what actually changed. The old toast printed the number of directory
+      // rows processed, so a second sync of unchanged data still claimed
+      // "已同步 N 位联系人" while the list stayed the same.
+      const created = result.created ?? 0;
+      const updated = result.updated ?? 0;
+      if (created > 0) {
+        const extra = updated > 0 ? `，另有 ${updated} 位已存在并更新` : "";
+        toast.push(`新增 ${created} 位联系人${extra}`, "success");
+      } else if (updated > 0) {
+        toast.push(
+          `没有新增联系人：通讯录里的 ${updated} 位已经在列表里了（已刷新其资料）`,
+          "info",
+        );
+      } else {
+        toast.push("没有同步到联系人，请检查通讯录权限范围", "info");
+      }
     } catch (error) {
       toast.push(error instanceof Error ? error.message : "同步联系人失败", "error");
     } finally {
@@ -90,8 +151,12 @@ export function StartConversationModal({
       return;
     }
     setFormError("");
-    if ((!selected && !manual) || !text.trim()) {
+    if (!selected && !manual) {
       toast.push("请选择联系人或填写外部联系人 open_id", "error");
+      return;
+    }
+    if (!text.trim()) {
+      toast.push("请填写首条消息", "error");
       return;
     }
     setBusy(true);
@@ -120,7 +185,7 @@ export function StartConversationModal({
       open
       onClose={onClose}
       title="发起会话"
-      subtitle="以你本人的飞书身份，发起 1:1 私聊"
+      subtitle={copy.subtitle}
       wide
       footer={
         <>
@@ -178,7 +243,7 @@ export function StartConversationModal({
           <div className="start-chat-empty">
             <UserRound size={22} />
             <strong>没有可选联系人</strong>
-            <span>请让企业管理员把联系人加入应用可用范围，或配置飞书通讯录数据权限后点击「同步通讯录」。</span>
+            <span>{copy.emptyHint}</span>
           </div>
         )}
         {options.map((contact: Contact) => {
@@ -203,7 +268,7 @@ export function StartConversationModal({
       <div className="start-chat-manual">
         <div className="start-chat-manual-head">
           <strong>外部联系人</strong>
-          <span>手机号/邮箱仅能解析本企业通讯录用户；外部联系人请填飞书 open_id</span>
+          <span>{copy.manualHint}</span>
         </div>
         <div className="start-chat-manual-fields">
           <input
@@ -212,12 +277,8 @@ export function StartConversationModal({
               setManualOpenId(event.target.value);
               setFormError("");
             }}
-            placeholder={
-              platform === "feishu"
-                ? "ou_xxx、name@example.com 或 11 位手机号"
-                : "平台用户 ID"
-            }
-            aria-label="外部联系人 open_id 或邮箱"
+            placeholder={copy.handlePlaceholder}
+            aria-label={`外部联系人标识（${platformMeta[platform].label}）`}
           />
           <input
             value={manualName}
@@ -227,10 +288,8 @@ export function StartConversationModal({
           />
         </div>
         {manualError && <p className="start-chat-error">{manualError}</p>}
-        {platform === "feishu" && !manualError && manualOpenId.trim() && (
-          <p className="start-chat-hint">
-            手机号/邮箱会先在飞书通讯录解析；外部联系人查不到时请改用 open_id。
-          </p>
+        {!manualError && manualOpenId.trim() && (
+          <p className="start-chat-hint">{copy.typingHint}</p>
         )}
       </div>
 

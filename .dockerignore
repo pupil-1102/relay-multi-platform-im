@@ -1,0 +1,57 @@
+# Build context exclusions. Everything here is either secret, regenerable, or
+# platform-specific — none of it belongs in the image.
+
+# ---- secrets ----
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# ---- python ----
+.venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest-tmp/
+pytest-of-*/
+
+# ---- node ----
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# ---- tools / runtimes ----
+.tools/
+.dws/
+.dws-home/
+.dws-keychain/
+.dws-im-downloads/
+wecom-verify/
+
+# ---- git / CI / editor ----
+.git/
+.gitignore
+.github/
+.vscode/
+.idea/
+
+# ---- docs & harness artefacts ----
+docs/
+.agent-teams/
+.tmp/
+.tmp-*/
+.dsh-office-*/
+*.log
+*.md
+!README.md
+
+# ---- tests are not shipped ----
+backend/tests/
+bridge/
+scripts/

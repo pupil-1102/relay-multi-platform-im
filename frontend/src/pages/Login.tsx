@@ -1,9 +1,10 @@
 import { useNavigate, useSearchParams, Navigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  Info,
   Loader2,
   LogIn,
   MessageSquare,
@@ -17,6 +18,7 @@ import type { Platform } from "../types";
 import { platformMeta } from "../utils";
 import { useToast } from "../Toast";
 import { useState } from "react";
+import { DingTalkAccountQr } from "../components/DingTalkAccountQr";
 
 const platformCopy: Record<Platform, { title: string; subtitle: string }> = {
   feishu: { title: "飞书", subtitle: "任务 v2 · 引用回复 · 任务事件" },
@@ -27,10 +29,11 @@ const platformCopy: Record<Platform, { title: string; subtitle: string }> = {
 type Mode = "login" | "register";
 
 export function Login() {
-  const { me, loginDemo, loginWithPassword, registerAccount } = useAuth();
+  const { me, loginDemo, loginWithPassword, registerAccount, refresh } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const toast = useToast();
+  const queryClient = useQueryClient();
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -38,6 +41,19 @@ export function Login() {
   const [formBusy, setFormBusy] = useState(false);
   const [demoBusy, setDemoBusy] = useState(false);
   const [formError, setFormError] = useState("");
+
+  /**
+   * 扫码登录成功后的收尾。
+   *
+   * 后端 `qr-callback` 会自己 `set_session_cookie`：这可能是**首次登录**（会话刚建立），
+   * 也可能是已登录用户多绑一个身份。这里统一按「普通登录成功」处理——刷新 `me` 后
+   * 由 `AuthProvider` 驱动跳转，不假设一定是在给已登录账号加绑。
+   */
+  const onQrCompleted = async () => {
+    await refresh();
+    await queryClient.invalidateQueries({ queryKey: ["auth-config"] });
+    navigate("/", { replace: true });
+  };
 
   const config = useQuery({ queryKey: ["auth-config"], queryFn: api.authConfig });
 
@@ -223,6 +239,28 @@ export function Login() {
               />
             </label>
             {formError && <p className="login-form-error">{formError}</p>}
+            {!isRegister && !allowRegistration && config.data?.demo_login && (
+              // In self-registration-off deployments the operator can choose
+              // to publish the reviewer account from .env. Nothing is
+              // hard-coded in the repository.
+              <div className="login-demo-card">
+                <div className="login-demo-head">
+                  <Info size={14} />
+                  <span>评审演示账号</span>
+                </div>
+                <div className="login-demo-row">
+                  <span>邮箱</span>
+                  <code>{config.data.demo_login.email}</code>
+                </div>
+                <div className="login-demo-row">
+                  <span>密码</span>
+                  <code>{config.data.demo_login.password}</code>
+                </div>
+                <p className="login-demo-note">
+                  该账号已绑定飞书 / 钉钉 / 企业微信三个平台身份，可直接体验收发消息。为保护演示环境，平台配置、解绑身份与删除操作已设为只读。
+                </p>
+              </div>
+            )}
             <button className="button primary wide" type="submit" disabled={formBusy}>
               {formBusy ? (
                 <Loader2 size={16} className="spin" />
@@ -234,7 +272,9 @@ export function Login() {
               {isRegister ? "创建账号" : "登录"}
             </button>
             {!allowRegistration && (
-              <p className="login-hint">当前部署已关闭自助注册，请使用平台账号登录或联系管理员。</p>
+              <p className="login-hint">
+                当前部署已关闭自助注册，请使用上方评审演示账号登录。
+              </p>
             )}
           </form>
 
@@ -271,6 +311,22 @@ export function Login() {
             })}
           </div>
 
+          {/*
+            钉钉账号扫码登录：不要求先登录 Relay（后端 qr-start/qr-callback 无门槛，
+            见 t2 契约 §2.1 修订），所以它必须出现在登录页——它本身就是首次登录入口。
+            dws 授权入口**不在这里**：那三个端点必须已登录（能改本机 dws profile），
+            只在「平台配置」页提供。
+          */}
+          <div className="login-divider">
+            <span>或扫码登录</span>
+          </div>
+          <div className="login-qr">
+            <DingTalkAccountQr
+              configured={config.data?.configured?.dingtalk === true}
+              onCompleted={onQrCompleted}
+            />
+          </div>
+
           {config.data?.dev_login && (
             <>
               <div className="login-divider">
@@ -286,7 +342,7 @@ export function Login() {
           <p className="login-note">
             {config.data?.demo_mode
               ? "演示模式使用 mock 平台适配器，全部闭环能力可操作、可验收；真实平台凭据配置后可切换。"
-              : "账号注册与邮箱登录可直接使用；平台账号授权后才会接收该平台的真实消息。"}
+              : "三个平台身份已绑定到演示账号，登录后即可查看并回复真实消息。"}
           </p>
         </div>
 

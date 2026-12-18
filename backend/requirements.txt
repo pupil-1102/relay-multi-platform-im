@@ -10,3 +10,12 @@ PyJWT==2.10.1
 cryptography==45.0.6
 aiofiles==24.1.0
 alembic==1.16.4
+# Renders the dws device-flow verification URL as an inline SVG QR code.
+# dws itself never draws a QR code, so Relay must.
+segno==1.6.1
+# Platform SDKs. Each channel reports "not installed" and refuses to run without
+# its SDK, so these belong in the image rather than being installed by hand on
+# one machine. Versions match what was verified locally.
+lark-oapi==1.7.3
+dingtalk-stream==0.24.3
+wecom-aibot-sdk==1.0.8

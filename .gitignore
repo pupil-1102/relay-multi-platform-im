@@ -35,12 +35,16 @@ frontend/.vite/
 # Local tools / harness artifacts
 .tools/
 .dws/
+.dws-home/
 .dws-im-downloads/
 .dsh-office-*/
 .tmp/
 .tmp-*/
 .uv-cache/
 *.tsbuildinfo
+.agent-teams/
+relay-askpass/
+tmp*.sh
 
 # Private project evidence
 # README uses sanitized screenshots from docs/readme/.

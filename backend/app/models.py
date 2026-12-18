@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base, UTCDateTime, utcnow
@@ -151,6 +151,7 @@ class Task(Base):
     __table_args__ = (
         UniqueConstraint("owner_id", "source_message_id", name="uq_task_owner_source_message"),
         Index("ix_task_owner_status", "owner_id", "status"),
+        Index("ix_task_owner_remind_at", "owner_id", "remind_at", unique=False),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -163,6 +164,14 @@ class Task(Base):
     origin: Mapped[str] = mapped_column(String(20), default=TaskOrigin.MESSAGE)
     assignee_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     due_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # Due reminder. ``remind_at`` is ``due_at - remind_before_minutes`` and is
+    # kept in sync by the API layer (30-minute lead by default). ``reminded_at``
+    # guards against a duplicate notification; ``remind_dismissed_at`` is set
+    # when the user acknowledges or snoozes the banner. All NULL = no reminder.
+    remind_before_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    remind_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    remind_dismissed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     priority: Mapped[str] = mapped_column(String(20), default="normal")
     version: Mapped[int] = mapped_column(Integer, default=1)
     sync_state: Mapped[str] = mapped_column(String(20), default=SyncState.LOCAL)
@@ -292,6 +301,10 @@ class ConversationRead(Base):
     platform: Mapped[str] = mapped_column(String(20))
     platform_chat_id: Mapped[str] = mapped_column(String(300))
     last_read_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    # Hidden conversations are excluded from the sidebar but keep their messages
+    # (and search still finds them). Deleting is a separate, physical operation.
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    hidden_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
 
 class PlatformConfig(Base):

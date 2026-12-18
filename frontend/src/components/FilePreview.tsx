@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Download, ExternalLink, FileText, Loader2 } from "lucide-react";
 import { api } from "../api";
 import type { FileItem } from "../types";
-import { formatBytes, formatDateTime, isImage, isPdf, isText } from "../utils";
+import { cn, formatBytes, formatDateTime, isImage, isPdf, isText } from "../utils";
 import { PlatformBadge } from "./Primitives";
 
 export function FilePreview({
@@ -59,9 +59,14 @@ export function FilePreview({
     };
   }, [file.id]);
 
+  const showImage = status === "ready" && previewable && isImage(file.mime_type) && Boolean(blobUrl);
+
   return (
     <div className="drawer-overlay" onMouseDown={onClose}>
-      <aside className="drawer file-drawer" onMouseDown={(event) => event.stopPropagation()}>
+      <aside
+        className={cn("drawer file-drawer", showImage && "image-mode")}
+        onMouseDown={(event) => event.stopPropagation()}
+      >
         <header className="drawer-head">
           <div className="file-drawer-title">
             <span className="file-icon large">
@@ -98,8 +103,10 @@ export function FilePreview({
               </a>
             </div>
           )}
-          {status === "ready" && previewable && isImage(file.mime_type) && blobUrl && (
-            <img className="preview-image" src={blobUrl} alt={file.filename} />
+          {showImage && blobUrl && (
+            <div className="preview-image-stage">
+              <img className="preview-image" src={blobUrl} alt={file.filename} />
+            </div>
           )}
           {status === "ready" && previewable && isPdf(file.mime_type) && blobUrl && (
             <iframe className="preview-pdf" src={blobUrl} title={file.filename} />

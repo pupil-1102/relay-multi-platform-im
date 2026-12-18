@@ -31,6 +31,7 @@ from ..platform.registry import AdapterRegistry
 from .accounts import context_for_user, get_account
 from .events import EventBus
 from .payloads import link_payload, message_brief, task_payload
+from .reminders import apply_reminder
 from .resilience import platform_gate
 from .sync import consume_token, is_echo, prepare_write, to_platform_status
 
@@ -103,6 +104,7 @@ async def create_task_from_message(
     description: str | None = None,
     assignee_id: str | None = None,
     due_at: datetime | None = None,
+    remind_before_minutes: int | None = None,
     sync_platform: bool = True,
 ) -> tuple[Task, bool]:
     existing = await session.scalar(
@@ -129,6 +131,11 @@ async def create_task_from_message(
         origin=TaskOrigin.MESSAGE,
         assignee_id=assignee_id or user.id,
         due_at=due_at,
+    )
+    # ``remind_at`` is derived, so it is written through one helper rather than
+    # set by hand: due_at - lead, and None (no reminder) when either is missing.
+    apply_reminder(
+        task, due_at=due_at, remind_before_minutes=remind_before_minutes
     )
     session.add(task)
     await session.flush()
@@ -196,7 +203,7 @@ async def create_task_from_message(
     await session.refresh(task)
     await session.refresh(task, ["links"])
     payload = await build_task_payload(session, task)
-    await bus.publish("task.created", payload)
+    await bus.publish("task.created", payload, owner_id=task.owner_id)
     return task, True
 
 
@@ -245,8 +252,15 @@ async def perform_task_action(
             select(TaskAction).where(TaskAction.client_action_id == payload.client_action_id)
         )
         if existing:
-            fresh = await get_task(session, task.id, user.id)
-            return existing, fresh or task
+            fresh = await get_task(session, task.id, user.id) or task
+            # Idempotent replay: nothing changed, but the caller that retried
+            # (and any other tab) must still see the current task state. The
+            # first execution already published task.updated/task.action; a
+            # single task.updated here is enough and avoids a duplicate action.
+            await bus.publish(
+                "task.updated", await build_task_payload(session, fresh), owner_id=fresh.owner_id
+            )
+            return existing, fresh
 
         action = TaskAction(
             task_id=task.id,
@@ -378,7 +392,7 @@ async def perform_task_action(
         fresh = await get_task(session, task.id, user.id)
         assert fresh is not None
         task_payload_data = await build_task_payload(session, fresh)
-        await bus.publish("task.updated", task_payload_data)
+        await bus.publish("task.updated", task_payload_data, owner_id=fresh.owner_id)
         await bus.publish(
             "task.action",
             {
@@ -388,6 +402,7 @@ async def perform_task_action(
                 "steps": steps,
                 "task": task_payload_data,
             },
+            owner_id=fresh.owner_id,
         )
         return action, fresh
 
@@ -449,5 +464,5 @@ async def sync_task_from_platform(
         fresh = await get_task(session, task.id)
         assert fresh is not None
         data = await build_task_payload(session, fresh)
-        await bus.publish("task.updated", data)
+        await bus.publish("task.updated", data, owner_id=fresh.owner_id)
         return {"status": "propagated", "task_id": task.id, "propagated": propagated, "failures": failures}

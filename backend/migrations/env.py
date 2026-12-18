@@ -16,14 +16,28 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+# Honour an explicit URL handed in by the caller (``Config.set_main_option``)
+# and only fall back to ``.env`` / ``Settings`` when none was supplied.
+# Overwriting unconditionally used to turn every in-process
+# ``alembic.command.*`` call into a migration of the *production* database,
+# whatever URL the caller had configured.
+#
+# The bare value from ``alembic.ini`` is a placeholder (``./data/app.db``), not
+# a caller decision: a plain ``alembic upgrade head`` on the CLI must keep
+# resolving through ``.env`` exactly as before. So "explicit" means: the
+# resolved URL is non-empty *and* not that literal placeholder.
+_INI_PLACEHOLDER_URL = "sqlite+aiosqlite:///./data/app.db"
+_configured_url = (config.get_main_option("sqlalchemy.url") or "").strip()
+if not _configured_url or _configured_url == _INI_PLACEHOLDER_URL:
+    _configured_url = get_settings().database_url
+    # Config values are configparser-interpolated, so a literal "%" must be doubled.
+    config.set_main_option("sqlalchemy.url", _configured_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
     context.configure(
-        url=settings.database_url,
+        url=_configured_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

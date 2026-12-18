@@ -2,6 +2,7 @@ import { forwardRef } from "react";
 import {
   AlertCircle,
   CheckCheck,
+  Clock3,
   FileText,
   ListPlus,
   MessageSquareReply,
@@ -9,7 +10,8 @@ import {
   Rows3,
 } from "lucide-react";
 import type { Message } from "../types";
-import { cn, formatTime, platformMeta, statusMeta } from "../utils";
+import { cn, formatTime, outboundIdentityLabel, platformMeta, statusMeta } from "../utils";
+import { ExtractTaskButton } from "./ExtractTaskButton";
 import { Avatar, PlatformBadge, StatusPill } from "./Primitives";
 
 interface Props {
@@ -26,6 +28,7 @@ export const MessageItem = forwardRef<HTMLDivElement, Props>(function MessageIte
   ref,
 ) {
   const outbound = message.direction === "outbound";
+  const identityLabel = outbound ? outboundIdentityLabel(message) : "";
   const imageFile = message.files.find((file) => file.mime_type.startsWith("image/"));
   const otherFiles = message.files.filter((file) => !file.mime_type.startsWith("image/"));
   return (
@@ -43,10 +46,31 @@ export const MessageItem = forwardRef<HTMLDivElement, Props>(function MessageIte
           {message.auto_reply_rule_id && <span className="auto-tag">自动回复</span>}
           <span className="message-time">{formatTime(message.created_at)}</span>
           {outbound && (
-            <span className={cn("delivery-tag", message.delivery_status)}>
-              {message.delivery_status === "failed" ? <AlertCircle size={12} /> : <CheckCheck size={12} />}
-              {message.delivery_status === "failed" ? "发送失败" : "已发送"}
-            </span>
+            <>
+              <span className={cn("delivery-tag", message.delivery_status)}>
+                {message.delivery_status === "failed" ? (
+                  <><AlertCircle size={12} />发送失败</>
+                ) : message.delivery_status === "pending" ? (
+                  <><Clock3 size={12} />发送中</>
+                ) : message.delivery_status === "sent" ? (
+                  <><CheckCheck size={12} />已发送</>
+                ) : (
+                  // Unknown/legacy status ("received" on a mirrored outbound
+                  // row) must not render a green success checkmark.
+                  <><Clock3 size={12} />状态未知</>
+                )}
+              </span>
+              {/* P2-1：出站气泡标明实际走的渠道身份（本人身份 / 机器人 / 身份未知）。
+                  复用 .delivery-tag 的小号灰字样式（.chat-tag 在消息流里被隐藏），
+                  不改变消息布局。 */}
+              <span
+                className="delivery-tag"
+                title={`发送渠道身份：${identityLabel}`}
+                data-identity-label={identityLabel}
+              >
+                · {identityLabel}
+              </span>
+            </>
           )}
         </div>
 
@@ -110,9 +134,14 @@ export const MessageItem = forwardRef<HTMLDivElement, Props>(function MessageIte
               <MessageSquareReply size={14} /> 回复
             </button>
             {!message.task && (
-              <button onClick={() => onCreateTask(message)} title="转为待办">
-                <ListPlus size={14} /> 转为待办
-              </button>
+              <>
+                <button onClick={() => onCreateTask(message)} title="转为待办">
+                  <ListPlus size={14} /> 转为待办
+                </button>
+                {/* C：智能提取入口。只预填 CreateTaskModal，用户确认后才建任务。
+                    按用户要求恢复为随 .message-actions 一起悬停显示（不再常驻）。 */}
+                <ExtractTaskButton message={message} compact />
+              </>
             )}
             {message.task && (
               <button onClick={() => onOpenTask(message.task!.id)} title="查看待办">

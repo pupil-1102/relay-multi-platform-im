@@ -6,12 +6,12 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import selectinload
 
 from ..deps import AdaptersDep, BusDep, CurrentUser, SessionDep, SettingsDep
 from ..db import utcnow
-from ..models import FileView, Message, Task
+from ..models import FileRecord, FileView, Message, Task
 from ..models import ConversationRead
 from ..platform.base import PlatformError
 from ..services.accounts import context_for_user
@@ -44,7 +44,35 @@ class StartConversationRequest(BaseModel):
 
 
 def _validate_start_handle(platform: str, handle: str) -> None:
-    """Reject values Feishu cannot use as receive_id before calling the API."""
+    """Reject values the platform cannot use as a receive id, before sending.
+
+    Feishu needs an ``ou_``/``oc_`` id or an email. WeCom needs a real userid or
+    chat id — a bare display name such as "测试壬" is not one, and passing it
+    through produced a send that only failed later with
+    ``errcode=93006 invalid chatid``. Catching it here turns an opaque platform
+    error into an actionable message.
+    """
+    if platform == "wecom":
+        value = (handle or "").strip()
+        if not value:
+            raise HTTPException(status_code=400, detail="请填写企业微信联系人 ID")
+        # A WeCom userid is ASCII with no spaces; a Chinese display name is not.
+        # Chat ids from the aibot channel look like wrXXXX.../encrypted strings.
+        looks_like_name = any(ch.isspace() for ch in value) or any(
+            "\u4e00" <= ch <= "\u9fff" for ch in value
+        )
+        if looks_like_name:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"「{value}」看起来是显示名称，不是企业微信 ID。"
+                    "企业微信发送需要对方的 userid（例如 TestUserA）"
+                    "或会话 chatid；请改用正确的 ID，"
+                    "或从已有会话进入后再发送。"
+                ),
+            )
+        return
+
     if platform != "feishu":
         return
     value = handle.strip()
@@ -155,6 +183,55 @@ def _preview(message: Message) -> str:
     return "[消息]"
 
 
+def _raw_chat_title(raw_json: str | None) -> str:
+    """Extract a display title from a message's raw payload, if it has one.
+
+    Mirrors write ``conversation_title`` (WeCom MCP ``chat_name``, DingTalk
+    conversation ``name``, Feishu chat title). Older/inbound payloads may carry
+    the platform's own key, so accept those as fall-backs. Only top-level
+    string fields are read: nested sender names are not titles.
+    """
+    import json
+
+    try:
+        raw = json.loads(raw_json or "{}")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    for key in (
+        "conversation_title",
+        "chat_name",
+        "chatName",
+        "conversationName",
+        "chat_default_name",
+    ):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+#: Names the platform (or our mirror) uses when no real group name is set.
+#: They are not wrong — a WeCom group can literally be called 未命名企业 — but
+#: shown alone they are indistinguishable from "title lookup failed", so the
+#: group id tail is appended to keep two unnamed groups apart.
+_PLACEHOLDER_GROUP_TITLES = {
+    "未命名企业",
+    "未命名",
+    "未命名群",
+    "未命名群聊",
+    "群聊",
+    "群",
+    "未知",
+    "未知群聊",
+}
+
+
+def _group_tail(chat_id: str) -> str:
+    return chat_id[-6:] if chat_id else ""
+
+
 async def _chat_title(
     session,
     settings,
@@ -165,16 +242,21 @@ async def _chat_title(
     chat_type: str,
     latest: Message,
     last_inbound: Message | None,
+    rows: list[Message] | None = None,
 ) -> str:
-    raw_title = ""
-    try:
-        import json
-
-        raw = json.loads(latest.raw_json or "{}")
-        raw_title = str(raw.get("conversation_title") or "").strip()
-    except ValueError:
-        pass
+    raw_title = _raw_chat_title(latest.raw_json)
+    if not raw_title and rows:
+        # The newest row is often Relay's own outbound message (no raw
+        # payload), while an earlier mirrored row carries the conversation
+        # title. Scan newest-first so the most recent known title wins.
+        for row in rows:
+            raw_title = _raw_chat_title(row.raw_json)
+            if raw_title:
+                break
     if raw_title:
+        if chat_type == "group" and raw_title in _PLACEHOLDER_GROUP_TITLES:
+            tail = _group_tail(chat_id)
+            return f"{raw_title}（尾号 {tail}）" if tail else raw_title
         return raw_title
     if chat_type == "group":
         try:
@@ -184,10 +266,21 @@ async def _chat_title(
             if resolver is not None:
                 name = await resolver(account, chat_id)
                 if name:
+                    name = str(name).strip()
+                    if name in _PLACEHOLDER_GROUP_TITLES:
+                        tail = _group_tail(chat_id)
+                        return f"{name}（尾号 {tail}）" if tail else name
                     return name
         except Exception:  # noqa: BLE001
             pass
-        return f"群聊 {chat_id[-6:]}" if chat_id else "群聊"
+        tail = _group_tail(chat_id)
+        if platform == "wecom":
+            # WeComAdapter has no get_chat_name, and asking the MCP for the
+            # name on every list request would put a network call on the
+            # inbox path. Fall back to an explicit, readable label instead of
+            # an opaque id.
+            return f"企业微信群（尾号 {tail}）" if tail else "企业微信群"
+        return f"群聊 {tail}" if tail else "群聊"
     if last_inbound and last_inbound.sender_name.strip():
         return last_inbound.sender_name.strip()
     receiver = latest.receiver_platform_id
@@ -207,6 +300,21 @@ async def _chat_title(
     return f"私聊 {chat_id[-6:]}" if chat_id else "私聊"
 
 
+async def _hidden_chat_map(session, owner_id: str) -> dict[tuple[str, str], ConversationRead]:
+    """Conversation-read rows for this owner, keyed by (platform, chat_id).
+
+    Hidden state lives on ``conversation_reads`` (one row per owner/chat thanks
+    to ``uq_conversation_read``), so every caller needs this map to answer
+    "is this conversation hidden?" without an N+1 query.
+    """
+    reads = (
+        await session.scalars(
+            select(ConversationRead).where(ConversationRead.owner_id == owner_id)
+        )
+    ).all()
+    return {(row.platform, row.platform_chat_id): row for row in reads}
+
+
 async def unread_total(session, owner_id: str) -> int:
     messages = (
         await session.scalars(
@@ -223,10 +331,17 @@ async def unread_total(session, owner_id: str) -> int:
         )
     ).all()
     read_map = {(row.platform, row.platform_chat_id): row.last_read_at for row in reads}
+    # A hidden conversation is deliberately out of the sidebar. Its unread
+    # messages keep existing, but they must not inflate the header badge: the
+    # operator cannot clear a counter for a row they cannot see.
+    hidden = {
+        (row.platform, row.platform_chat_id) for row in reads if row.hidden
+    }
     return sum(
         1
         for message in messages
         if message.platform_chat_id
+        and (message.platform, message.platform_chat_id) not in hidden
         and (
             (read_map.get((message.platform, message.platform_chat_id)) is None)
             or message.created_at > read_map[(message.platform, message.platform_chat_id)]
@@ -242,8 +357,19 @@ async def list_conversations(
     adapters: AdaptersDep,
     platform: str | None = None,
     q: str | None = None,
+    include_hidden: bool = False,
     limit: int = Query(default=100, ge=1, le=200),
 ) -> dict[str, Any]:
+    """List conversations, newest first.
+
+    Visibility rules for the ``hidden`` flag (see ``POST /{id}/hide``):
+
+    * no ``q``: hidden conversations are left out (that is the point of hiding);
+      ``include_hidden=true`` opts back in for the "show hidden" toggle.
+    * with ``q``: hidden conversations are **always** included. Hiding is not
+      deletion — the messages are still there and must stay findable so the
+      operator can search for them and continue the conversation.
+    """
     stmt = (
         select(Message)
         .where(Message.owner_id == user.id, Message.platform_chat_id.is_not(None))
@@ -255,12 +381,11 @@ async def list_conversations(
         stmt = stmt.where(Message.platform == platform)
     messages = list((await session.scalars(stmt)).all())
 
-    reads = (
-        await session.scalars(
-            select(ConversationRead).where(ConversationRead.owner_id == user.id)
-        )
-    ).all()
-    read_map = {(row.platform, row.platform_chat_id): row.last_read_at for row in reads}
+    reads = await _hidden_chat_map(session, user.id)
+    read_map = {key: row.last_read_at for key, row in reads.items()}
+    hidden_chats = {key for key, row in reads.items() if row.hidden}
+    # Search must find hidden conversations, so only the "browse" path filters.
+    show_hidden = bool(q) or include_hidden
 
     grouped: dict[tuple[str, str], list[Message]] = {}
     for message in messages:
@@ -269,6 +394,9 @@ async def list_conversations(
 
     items = []
     for (item_platform, chat_id), rows in grouped.items():
+        is_hidden = (item_platform, chat_id) in hidden_chats
+        if is_hidden and not show_hidden:
+            continue
         latest = rows[0]
         last_inbound = next((row for row in rows if row.direction == "inbound"), None)
         title = await _chat_title(
@@ -281,6 +409,7 @@ async def list_conversations(
             latest.chat_type,
             latest,
             last_inbound,
+            rows=rows,
         )
         read_at = read_map.get((item_platform, chat_id))
         unread = sum(
@@ -299,6 +428,8 @@ async def list_conversations(
             "last_at": latest.created_at.isoformat(),
             "message_count": len(rows),
             "unread_count": unread,
+            # New key only: existing consumers keep working unchanged.
+            "hidden": is_hidden,
         }
         searchable = f"{title} {item['last_message']} {item['last_sender_name']}".lower()
         if q and q.lower() not in searchable:
@@ -443,16 +574,53 @@ async def start_conversation(
             else:
                 display_name = body.display_name or "飞书联系人"
 
+    if body.platform == "wecom" and settings.wecom_personal_enabled:
+        # A degraded bridge (UI automation profile) has no stable chat/sender
+        # ids, so "start a chat with this handle" cannot work: the key it would
+        # store is a display name. Fail with the reason instead of silently
+        # creating a conversation that later splits in two when the chat is
+        # renamed.
+        probe = getattr(adapters.get("wecom"), "personal_capabilities", None)
+        if probe is not None:
+            capabilities: dict[str, Any] = {}
+            try:
+                capabilities = await probe()
+            except PlatformError:
+                capabilities = {}
+            if capabilities.get("stable_ids") is False:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "当前企业微信通道无法按稳定标识建立新会话"
+                        "（通道桥只提供显示名）。请从已有会话进入后再发送。"
+                    ),
+                )
+
     _validate_start_handle(body.platform, handle)
 
     receiver_handle = handle
     resolved_dingtalk_chat = ""
     if body.platform == "dingtalk" and display_name:
+        from ..models import PlatformAccount
+        from ..platform.dingtalk import resolve_dws_profile
         from ..services.contacts import resolve_dingtalk_conversation
 
+        # The conversation list is the *caller's* own; resolving it under any
+        # other profile would match A's conversation names against B.
+        own_account = await session.scalar(
+            select(PlatformAccount).where(
+                PlatformAccount.user_id == user.id,
+                PlatformAccount.platform == "dingtalk",
+            )
+        )
+        if own_account is None:
+            raise HTTPException(status_code=400, detail="当前账号没有绑定钉钉身份")
         try:
+            own_profile = await resolve_dws_profile(
+                settings, str(own_account.platform_user_id or "")
+            )
             resolved_dingtalk_chat = await resolve_dingtalk_conversation(
-                settings, display_name
+                settings, display_name, profile=own_profile
             )
         except PlatformError as exc:
             raise HTTPException(status_code=502, detail=exc.message) from exc
@@ -471,8 +639,8 @@ async def start_conversation(
         raise HTTPException(
             status_code=502,
             detail=(
-                "未能解析钉钉单聊会话 ID（cid…）。请确认 dws 已登录（dws auth status），"
-                "并在钉钉客户端先给对方发一条消息，让会话出现在 dws 会话列表中。"
+                "未能解析钉钉单聊会话 ID（cid…）。请先在钉钉客户端给对方发一条消息，"
+                "让会话出现在 dws 会话列表中；若仍失败，请到「平台配置」页确认 dws 已扫码授权。"
             ),
         )
 
@@ -535,6 +703,16 @@ async def start_conversation(
                 )
             )
             await session.commit()
+            # A brand-new external-contact identity was just created: messages
+            # already in the operator's inbox from this handle (not yet
+            # attributed) can be linked to the new person right away (R3).
+            # Best-effort (R2): the conversation must still succeed if repair
+            # fails, and the failure must not expire `contact` so the
+            # `contact.display_name` read below keeps working (T1). The shared
+            # helper wraps the repair in a savepoint and logs.
+            from ..services.people import backfill_all_sender_attribution_best_effort
+
+            await backfill_all_sender_attribution_best_effort(session, context="start_conversation")
             display_name = contact.display_name
     return {
         "message": payload,
@@ -565,6 +743,165 @@ async def _require_chat(session, owner_id: str, conversation_id: str) -> tuple[s
         .limit(1)
     )
     return platform, chat_id, latest.chat_type if latest else "direct"
+
+
+async def _set_hidden(
+    session, owner_id: str, conversation_id: str, *, hidden: bool
+) -> dict[str, Any]:
+    """Flip ``conversation_reads.hidden`` for one conversation.
+
+    Idempotent: hiding an already-hidden conversation is not an error, which
+    keeps a double-click or a retried request harmless.
+    """
+    platform, chat_id, _ = await _require_chat(session, owner_id, conversation_id)
+    row = await session.scalar(
+        select(ConversationRead).where(
+            ConversationRead.owner_id == owner_id,
+            ConversationRead.platform == platform,
+            ConversationRead.platform_chat_id == chat_id,
+        )
+    )
+    now = utcnow()
+    if row is None:
+        # A conversation can exist without a read row (never opened). Create one
+        # instead of failing, otherwise the sidebar button would 404 on any chat
+        # the operator has not clicked into yet.
+        #
+        # ``last_read_at`` is seeded at the epoch rather than ``now``: creating
+        # the row must not mark anything read. With ``now`` every message would
+        # silently become read, and after an unhide the unread badge would stay
+        # at zero for a conversation the operator never actually opened.
+        row = ConversationRead(
+            owner_id=owner_id,
+            platform=platform,
+            platform_chat_id=chat_id,
+            last_read_at=datetime(1970, 1, 1, tzinfo=UTC),
+            hidden=hidden,
+            hidden_at=now if hidden else None,
+        )
+        session.add(row)
+    else:
+        row.hidden = hidden
+        row.hidden_at = now if hidden else None
+    await session.commit()
+    return {"ok": True, "conversation_id": conversation_id, "hidden": hidden}
+
+
+@router.post("/{conversation_id}/hide")
+async def hide_conversation(
+    conversation_id: str,
+    session: SessionDep,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Hide a conversation: it leaves the sidebar, the messages stay untouched.
+
+    Hiding is reversible and purely cosmetic. A hidden conversation is still
+    reachable by id (open + continue) and still matched by ``?q=`` search.
+    """
+    return await _set_hidden(session, user.id, conversation_id, hidden=True)
+
+
+@router.post("/{conversation_id}/unhide")
+async def unhide_conversation(
+    conversation_id: str,
+    session: SessionDep,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Show a hidden conversation in the sidebar again."""
+    return await _set_hidden(session, user.id, conversation_id, hidden=False)
+
+
+@router.delete("/{conversation_id}")
+async def delete_conversation(
+    conversation_id: str,
+    session: SessionDep,
+    user: CurrentUser,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Delete a conversation's messages. Irreversible, so ``confirm`` is required.
+
+    What is removed: only the ``messages`` rows of this conversation (and the
+    conversation's read-state row, so a future message starts a fresh, visible
+    conversation instead of inheriting the deleted one's hidden flag).
+
+    What is kept on purpose:
+
+    * ``files`` — the requirement is explicit that attachments survive. Their
+      ``message_id`` is nulled out *first* (see the comment below), so they turn
+      into owner-scoped orphans rather than disappearing with the message.
+    * ``unified_tasks`` — tasks created from these messages stay; only their
+      ``source_message_id`` becomes dangling, which the task payload already
+      renders as ``source_message: null``.
+    """
+    if not confirm:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "删除会话不可恢复：会永久清除该会话的全部消息。"
+                "确认删除请带 ?confirm=true；只想从列表里收起会话请用 hide。"
+            ),
+        )
+
+    platform, chat_id, _ = await _require_chat(session, user.id, conversation_id)
+    scope = (
+        Message.owner_id == user.id,
+        Message.platform == platform,
+        Message.platform_chat_id == chat_id,
+    )
+    # Subqueries keep this one statement regardless of conversation size: a
+    # sqlite IN(...) list would blow past the bound-parameter limit on a chat
+    # with a few thousand messages.
+    message_ids = select(Message.id).where(*scope)
+
+    deleted_messages = int(
+        await session.scalar(select(func.count()).select_from(Message).where(*scope)) or 0
+    )
+    files_kept = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(FileRecord)
+            .where(FileRecord.message_id.in_(message_ids))
+        )
+        or 0
+    )
+
+    # Detach files BEFORE deleting the messages.
+    #
+    # ``files.message_id`` is declared ON DELETE SET NULL, so a raw DELETE would
+    # already keep them — but ``Message.files`` is mapped with
+    # ``cascade="all, delete-orphan"``, and any ORM-level delete of a Message
+    # (``session.delete(msg)``) deletes the FileRecord rows instead. Doing the
+    # detach here as well means the "files are kept" guarantee holds no matter
+    # which path runs, including on a database whose foreign_keys pragma is off.
+    # Verified by .tmp/probe_delete_paths.py: ORM delete => files 3 -> 0,
+    # this path => files 3 -> 3 (detached).
+    await session.execute(
+        update(FileRecord)
+        .where(FileRecord.message_id.in_(message_ids))
+        .values(message_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Message).where(*scope).execution_options(synchronize_session=False)
+    )
+    # The read state describes a conversation whose messages no longer exist.
+    # Leaving it would make the next inbound message in this chat invisible.
+    await session.execute(
+        delete(ConversationRead)
+        .where(
+            ConversationRead.owner_id == user.id,
+            ConversationRead.platform == platform,
+            ConversationRead.platform_chat_id == chat_id,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return {
+        "ok": True,
+        "conversation_id": conversation_id,
+        "deleted_messages": deleted_messages,
+        "files_kept": files_kept,
+    }
 
 
 @router.post("/{conversation_id}/read")
@@ -670,7 +1007,7 @@ async def conversation_send(
 ) -> dict[str, Any]:
     platform, chat_id, chat_type = await _require_chat(session, user.id, conversation_id)
     try:
-        return await send_text(
+        payload = await send_text(
             session,
             settings=settings,
             adapters=adapters,
@@ -689,6 +1026,11 @@ async def conversation_send(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PlatformError as exc:
         raise HTTPException(status_code=502, detail=exc.message) from exc
+    # send_* swallows PlatformError and returns a failed payload; without this
+    # check the composer shows a success toast for a failed bubble.
+    if payload.get("delivery_status") != "sent":
+        raise HTTPException(status_code=502, detail=payload.get("error") or "发送失败")
+    return payload
 
 
 @router.post("/{conversation_id}/file")
@@ -708,7 +1050,7 @@ async def conversation_send_file(
     if not data:
         raise HTTPException(status_code=400, detail="文件内容为空")
     try:
-        return await send_file_message(
+        payload = await send_file_message(
             session,
             settings=settings,
             adapters=adapters,
@@ -728,3 +1070,6 @@ async def conversation_send_file(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PlatformError as exc:
         raise HTTPException(status_code=502, detail=exc.message) from exc
+    if payload.get("delivery_status") != "sent":
+        raise HTTPException(status_code=502, detail=payload.get("error") or "文件发送失败")
+    return payload

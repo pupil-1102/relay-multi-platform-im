@@ -9,6 +9,19 @@ from ..platform.base import AccountContext
 from ..security import decrypt_secret
 
 
+async def _backfill_attribution_best_effort(session: AsyncSession) -> None:
+    """Repair historical sender attribution after an account appeared.
+
+    Best-effort by contract: the binding has already committed and a repair
+    failure must never surface to the caller (reviewer R2/R3 pattern), nor
+    expire the caller's committed ORM objects (reviewer T1). Delegates to the
+    shared savepoint-based helper in ``services.people``.
+    """
+    from .people import backfill_all_sender_attribution_best_effort
+
+    await backfill_all_sender_attribution_best_effort(session, context="account bind")
+
+
 async def get_account(session: AsyncSession, user_id: str, platform: str) -> PlatformAccount | None:
     return await session.scalar(
         select(PlatformAccount).where(
@@ -80,4 +93,7 @@ async def bind_wecom_aibot_operator(
         )
     )
     await session.commit()
+    # The first aibot message may predate the binding; attribute it (and any
+    # other historical rows) now instead of waiting for a restart (R3).
+    await _backfill_attribution_best_effort(session)
     return True

@@ -15,9 +15,12 @@ from .api import (
     contacts,
     conversations,
     dev,
+    extract,
     files,
     health,
     messages,
+    people,
+    platform_health,
     platforms,
     send,
     tasks,
@@ -28,7 +31,9 @@ from .config import Settings, get_settings
 from .db import Database
 from .platform import build_registry
 from .services.events import EventBus
+from .services.feishu_quota import quota_guard
 from .services.platform_config import load_platform_configs
+from .services.process_watchdog import start_pids_watchdog, stop_pids_watchdog
 from .services.realtime import RealtimeManager, find_any_owner, find_connected_owners
 from .services.runners import RunnerManager
 from .services.seed import seed_demo
@@ -68,6 +73,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await db.init()
+        # Self-heal historical sender attribution on every boot (P0-1): a
+        # platform account bound/synced after its messages were ingested left
+        # ``sender_user_id`` NULL, so the people view reported ~0.7% coverage.
+        # The repair is idempotent and bounded (two reads + one bulk UPDATE per
+        # target user); a failure is logged and must not stop the app booting.
+        try:
+            async with db.session() as session:
+                from .services.people import backfill_all_sender_attribution
+
+                updated = await backfill_all_sender_attribution(session)
+                await session.commit()
+            if updated:
+                logger.info("Attribution self-heal linked %s historical inbound messages", updated)
+        except Exception:  # noqa: BLE001 - startup must never be blocked by repair
+            logger.exception("Attribution self-heal on startup failed")
         async with db.session() as session:
             await load_platform_configs(session, settings)
         active_adapters = build_registry(settings)
@@ -84,7 +104,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.adapters = active_adapters
         app.state.realtime = active_realtime
         app.state.runners = active_runners
+        app.state.pids_watchdog = start_pids_watchdog()
         app.state.started = True
+        # Feishu quota state (pause window + monthly call count) survives a
+        # restart: without persistence a deploy during an outage would probe
+        # the exhausted API again and forget how much budget was already spent.
+        try:
+            quota_guard.attach(Path(settings.data_dir) / "feishu_quota_state.json")
+            logger.info(
+                "Feishu quota state: %s",
+                "paused until probe" if quota_guard.blocked(str(settings.feishu_app_id)) else "active",
+            )
+        except Exception:  # noqa: BLE001 - quota persistence must never block boot
+            logger.warning("Feishu quota state could not be loaded", exc_info=True)
         if settings.enable_real_channels and not settings.demo_mode:
             if settings.multi_user_channels:
                 owners = await find_connected_owners(db)
@@ -100,6 +132,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            # Terminate any in-flight ``dws auth login`` (and its stderr drain
+            # task) so a shutdown leaves no orphan process behind. Created
+            # lazily by the dws login endpoints, so it may not exist.
+            await stop_pids_watchdog(getattr(app.state, "pids_watchdog", None))
+            dws_auth = getattr(app.state, "dws_auth", None)
+            if dws_auth is not None:
+                try:
+                    await dws_auth.close()
+                except Exception:  # noqa: BLE001 - shutdown must always complete
+                    logger.warning("dws auth cleanup failed", exc_info=True)
             await app.state.runners.stop()
             await app.state.realtime.stop()
             await app.state.adapters.stop()
@@ -126,15 +168,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    # Judges get the operator account, so destructive endpoints are gated while
+    # READONLY_MODE names that account. Added after CORS so it runs innermost
+    # (closest to the routes) and can short-circuit before any handler mutates.
+    if settings.readonly_mode:
+        from .services.readonly_guard import ReadonlyGuardMiddleware
+
+        app.add_middleware(ReadonlyGuardMiddleware, settings=settings)
+
     for router in (
         auth.router,
         conversations.router,
         messages.router,
+        # ``extract`` and ``platform_health`` are registered BEFORE ``tasks`` and
+        # ``platforms``: both reuse those prefixes and must win the path match.
+        # ``tasks.py`` declares GET /{task_id}, whose wildcard would otherwise
+        # swallow POST /api/tasks/extract.
+        extract.router,
         tasks.router,
         files.router,
         contacts.router,
+        people.router,
         send.router,
         platforms.router,
+        platform_health.router,
         auto_reply.router,
         health.router,
         dev.router,

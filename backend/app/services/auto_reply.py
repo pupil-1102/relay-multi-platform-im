@@ -7,6 +7,7 @@ from running when the platform account is not connected.
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import timedelta
 from typing import Any
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
 from ..db import utcnow
-from ..models import AutoReplyRule, Direction, FileRecord, Message, User
+from ..models import AutoReplyRule, Direction, FileRecord, Message, PlatformAccount, User
 from ..platform.registry import AdapterRegistry
 from .events import EventBus
 from .files import read_stored_bytes
@@ -26,6 +27,10 @@ from .send import send_text
 logger = logging.getLogger(__name__)
 
 ECHO_WINDOW = timedelta(minutes=10)
+# A rule with match_type="any" and cooldown_seconds=0 used to fire on every
+# re-ingested mirror row. Enforce a floor only for that combination so normal
+# keyword rules with an explicit zero cooldown keep their behaviour.
+MIN_ANY_COOLDOWN_SECONDS = 60
 PLATFORM_LABELS = {"feishu": "飞书", "dingtalk": "钉钉", "wecom": "企业微信"}
 
 
@@ -74,9 +79,14 @@ async def _recent_outbound_with_text(
 async def _within_cooldown(
     session: AsyncSession, rule: AutoReplyRule, message: Message
 ) -> bool:
-    if rule.cooldown_seconds <= 0:
-        return False
-    cutoff = utcnow() - timedelta(seconds=rule.cooldown_seconds)
+    cooldown = rule.cooldown_seconds
+    if cooldown <= 0:
+        # Only the "any + 0" combination gets a protective floor: it is the
+        # one that can turn a single re-ingested mirror row into a reply storm.
+        if rule.match_type != "any":
+            return False
+        cooldown = MIN_ANY_COOLDOWN_SECONDS
+    cutoff = utcnow() - timedelta(seconds=cooldown)
     recent = await session.scalar(
         select(Message.id)
         .where(
@@ -150,10 +160,37 @@ async def maybe_auto_reply(
     owner = await session.get(User, owner_id)
     if owner is None:
         return None
+    # Hard short-circuit for rows that can never be a real peer question.
+    # A mirror backfill carries raw["mirror"], old platform create_time and may
+    # have no mapped sender_user_id; replying to it starts an echo storm.
+    raw: dict[str, Any] = {}
+    if message.raw_json:
+        try:
+            parsed = json.loads(message.raw_json)
+            if isinstance(parsed, dict):
+                raw = parsed
+        except (TypeError, ValueError):
+            raw = {}
+    if raw.get("mirror") or raw.get("sender_type") in {"app", "bot"}:
+        return None
+    if message.auto_reply_rule_id or str(message.client_msg_id or "").startswith("auto:"):
+        return None
+    if message.platform_msg_id and str(message.platform_msg_id).startswith("auto:"):
+        return None
     # Never answer ourselves: mirrors turn our own outgoing messages into
     # inbound rows when the platform reports them back.
     if message.sender_user_id and message.sender_user_id == owner.id:
         return None
+    if message.sender_platform_id:
+        own_account = await session.scalar(
+            select(PlatformAccount.user_id).where(
+                PlatformAccount.platform == message.platform,
+                PlatformAccount.platform_user_id == message.sender_platform_id,
+                PlatformAccount.user_id == owner_id,
+            )
+        )
+        if own_account:
+            return None
     if await _recent_outbound_with_text(session, message, text) is not None:
         return None
 
@@ -214,11 +251,25 @@ async def maybe_auto_reply(
                     reply_to_message_id=message.id,
                     client_msg_id=f"auto:{rule.id}:{message.id}",
                 )
-        except Exception:  # noqa: BLE001 - an auto reply must never break ingest
-            logger.warning("auto reply failed for rule %s", rule.id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - an auto reply must never break ingest
+            # An auto reply must not break ingest, but it must not vanish either:
+            # the operator has no other way to learn that the rule fired and the
+            # message never went out. `send_text` already persisted a row with
+            # delivery_status="failed" and the platform error, which is what the
+            # inbox shows; this log line ties it back to the rule.
+            logger.warning(
+                "auto reply failed for rule %s (%s): %s",
+                rule.id,
+                getattr(exc, "code", type(exc).__name__),
+                str(exc)[:300],
+            )
             return None
         if payload.get("delivery_status") != "sent":
-            logger.info("auto reply not delivered for rule %s: %s", rule.id, payload.get("error"))
+            logger.warning(
+                "auto reply not delivered for rule %s: %s",
+                rule.id,
+                payload.get("error") or "unknown delivery error",
+            )
             return None
         row = await session.get(Message, payload["id"])
         if row is not None:
@@ -235,6 +286,7 @@ async def maybe_auto_reply(
                 "platform": message.platform,
                 "chat_id": message.platform_chat_id,
             },
+            owner_id=owner_id,
         )
         logger.info("auto reply sent rule=%s platform=%s", rule.id, message.platform)
         return {"rule_id": rule.id, "message_id": payload["id"]}

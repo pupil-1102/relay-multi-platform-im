@@ -26,6 +26,21 @@ EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PLATFORM_NAMES = {"feishu": "飞书", "dingtalk": "钉钉", "wecom": "企业微信"}
 
 
+async def _backfill_attribution_after_bind(session: AsyncSession) -> None:
+    """Best-effort sender-attribution repair after an identity was bound.
+
+    The binding itself has already committed; a failure here must not turn a
+    successful login into "登录失败" / a 502 (reviewer R2), and must not expire
+    the caller's committed ``user`` ORM instance either (reviewer T1: a plain
+    rollback would make the route's later ``user.id`` raise MissingGreenlet).
+    The shared helper wraps the repair in a savepoint and logs; it is
+    idempotent, so the next boot's startup self-heal covers a failed attempt.
+    """
+    from .people import backfill_all_sender_attribution_best_effort
+
+    await backfill_all_sender_attribution_best_effort(session, context="identity bind")
+
+
 def _same_person(left: User, right: User) -> bool:
     """Two accounts are the same person only when both carry the same email."""
     left_email = (left.email or "").strip().lower()
@@ -382,6 +397,11 @@ async def _upsert_identity(
             account.token_expires_at = datetime.now(UTC) + timedelta(seconds=expires_in)
         account.status = "connected"
         await session.commit()
+        # Account (re)bound: attribute historical inbound mail from every bound
+        # handle to the user it now belongs to. All owners are repaired because
+        # the identity may be the sender in someone else's inbox too (multi-user
+        # deployments); the repair is idempotent, bounded and best-effort.
+        await _backfill_attribution_after_bind(session)
         return user
 
     user = None
@@ -420,6 +440,7 @@ async def _upsert_identity(
     )
     session.add(account)
     await session.commit()
+    await _backfill_attribution_after_bind(session)
     return user
 
 

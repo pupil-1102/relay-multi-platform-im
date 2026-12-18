@@ -5,15 +5,16 @@ import json
 import logging
 import threading
 import time
+import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 from ..config import Settings
 from ..db import Database
-from ..models import PlatformAccount, TaskLink, User
+from ..models import Message, PlatformAccount, TaskLink, User
 from ..platform.base import PlatformError
-from ..platform.feishu import message_type_label
+from ..platform.feishu import message_type_label, normalize_feishu_chat_type
 from ..platform.registry import AdapterRegistry
 from .events import EventBus
 from .emoji import normalize_feishu_emoji
@@ -161,8 +162,18 @@ class FeishuRunner:
     def _schedule(self, coro) -> None:
         if self.loop is None:
             logger.warning("Feishu runner has no event loop")
+            coro.close()
             return
-        asyncio.run_coroutine_threadsafe(coro, self.loop)
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+        def _report(done: asyncio.Future) -> None:
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.exception("Feishu scheduled task failed", exc_info=exc)
+
+        future.add_done_callback(_report)
 
     def _on_p2p_chat_entered(self, data: Any) -> None:
         try:
@@ -184,12 +195,16 @@ class FeishuRunner:
             message = event.message
             sender = event.sender
             sender_id = getattr(getattr(sender, "sender_id", None), "open_id", "") or ""
+            # ``oc_`` chat ids are used for p2p too, and topic_group is a group.
+            # Unknown values must not be guessed as "direct".
+            chat_kind = normalize_feishu_chat_type(message.chat_type)
             payload = {
                 "message_id": message.message_id,
                 "message_type": message.message_type,
                 "content": message.content,
                 "chat_id": message.chat_id,
-                "chat_type": "group" if message.chat_type == "group" else "direct",
+                "chat_type": chat_kind,
+                "raw_chat_type": message.chat_type,
                 "sender_id": sender_id,
                 "sender_name": "",
                 "mentions": [
@@ -290,7 +305,33 @@ class FeishuRunner:
                 )
             )
 
+        # WS reconnect can deliver a burst of old events. Keep the platform's
+        # create_time (ms epoch) so ordering, pagination cursors and the
+        # auto-reply echo window all use the real time instead of "now".
+        platform_created_at = None
+        raw_create_time = str(payload.get("create_time") or "")
+        if raw_create_time.isdigit():
+            try:
+                platform_created_at = datetime.fromtimestamp(int(raw_create_time) / 1000, tz=UTC)
+            except (ValueError, OSError, OverflowError):
+                platform_created_at = None
+
         async with self.db.session() as session:
+            chat_type = payload.get("chat_type")
+            if not chat_type:
+                # Unknown/missing chat_type: fall back to the recorded inbound
+                # history instead of defaulting to "direct".
+                chat_type = await session.scalar(
+                    select(Message.chat_type)
+                    .where(
+                        Message.owner_id == self.owner_id,
+                        Message.platform == "feishu",
+                        Message.platform_chat_id == payload.get("chat_id"),
+                        Message.direction == "inbound",
+                    )
+                    .order_by(Message.created_at.desc())
+                    .limit(1)
+                ) or "direct"
             resource_key = content.get("file_key") if payload["message_type"] == "sticker" else content.get("image_key")
             if payload["message_type"] in {"image", "sticker"} and resource_key:
                 try:
@@ -333,10 +374,12 @@ class FeishuRunner:
                     platform_msg_id=payload["message_id"],
                     text=text,
                     chat_id=payload.get("chat_id"),
-                    chat_type=payload.get("chat_type", "direct"),
+                    chat_type=chat_type,
                     sender_platform_id=payload.get("sender_id"),
                     sender_name=payload.get("sender_name") or "飞书用户",
                     content_type=content_type,
+                    direction="inbound",
+                    platform_created_at=platform_created_at,
                     raw=payload,
                     attachments=attachments,
                 ),
@@ -587,12 +630,40 @@ class WeComRunner:
         return bool(msgid) and msgid in self.frames
 
     async def reply_in_conversation(self, msgid: str, text: str) -> None:
+        """Answer inside the same aibot frame.
+
+        The body shape matters: the aibot reply channel rejects
+        ``{"msgtype": "text"}`` with ``errcode=40008 invalid message type``.
+        The only accepted text shape is a finished ``stream`` — the same shape the
+        SDK's own ``reply_stream`` helper builds. This used to send ``text``, so
+        every auto-reply failed on the ack while the UI looked fine.
+        """
         frame = self.frames.get(msgid)
         if frame is None:
             raise PlatformError("企微 aibot 消息帧已失效", code="wecom_aibot_frame_missing")
         if self.client is None:
             raise PlatformError("企微 aibot 未连接", code="wecom_aibot_offline")
-        await self.client.reply(frame, {"msgtype": "text", "text": {"content": text}})
+        stream_id = uuid.uuid4().hex
+        body = {
+            "msgtype": "stream",
+            "stream": {"id": stream_id, "finish": True, "content": text},
+        }
+        try:
+            await self.client.reply(frame, body)
+        except Exception as exc:  # noqa: BLE001
+            # The SDK surfaces a server-side ack rejection as a generic Exception
+            # ("Reply ack error: errcode=..."). Translate it so the caller gets a
+            # PlatformError with a code, instead of an opaque failure.
+            message = str(exc)
+            if "errcode=40008" in message or "invalid message type" in message:
+                raise PlatformError(
+                    f"企微 aibot 拒绝了回复消息体（{message[:160]}）",
+                    code="wecom_aibot_bad_msgtype",
+                ) from exc
+            raise PlatformError(
+                f"企微 aibot 回复失败：{message[:200]}",
+                code="wecom_aibot_reply_failed",
+            ) from exc
         self.status = {**self.status, "replies": self.status.get("replies", 0) + 1}
 
     async def send_to_chat(self, chat_id: str, text: str) -> None:
@@ -606,19 +677,53 @@ class WeComRunner:
         self.status = {**self.status, "replies": self.status.get("replies", 0) + 1}
 
     async def send_media(
-        self, chat_id: str, data: bytes, mime: str, filename: str
+        self,
+        chat_id: str,
+        data: bytes,
+        mime: str,
+        filename: str,
+        *,
+        chat_type: str | None = None,
     ) -> None:
-        """Proactive aibot media send for the WeCom composer."""
+        """Proactive aibot media send for the WeCom composer.
+
+        The aibot protocol takes a ``chat_type`` hint (1 = single/userid,
+        2 = group) so the server resolves ``chatid`` the right way; without it
+        a group id can be looked up as a userid (and a userid as a group).
+        Errors from the SDK are re-raised as ``PlatformError`` so the send path
+        can report a code instead of an opaque exception.
+        """
         if self.client is None:
             raise PlatformError("企微 aibot 未连接", code="wecom_aibot_offline")
         media_type = "image" if mime.startswith("image/") else "file"
-        uploaded = await self.client.upload_media(
-            data, type=media_type, filename=filename
-        )
-        media_id = uploaded.get("media_id") if isinstance(uploaded, dict) else getattr(uploaded, "media_id", "")
-        if not media_id:
-            raise PlatformError("企微 aibot 媒体上传未返回 media_id", code="wecom_aibot_media")
-        await self.client.send_media_message(chat_id, media_type, str(media_id))
+        try:
+            uploaded = await self.client.upload_media(
+                data, type=media_type, filename=filename
+            )
+            media_id = (
+                uploaded.get("media_id")
+                if isinstance(uploaded, dict)
+                else getattr(uploaded, "media_id", "")
+            )
+            if not media_id:
+                raise PlatformError(
+                    "企微 aibot 媒体上传未返回 media_id", code="wecom_aibot_media"
+                )
+            body: dict[str, Any] = {
+                "msgtype": media_type,
+                media_type: {"media_id": str(media_id)},
+            }
+            if chat_type in {"direct", "group"}:
+                # aibot_send_msg body.chat_type: 1 = single (userid), 2 = group.
+                body["chat_type"] = 1 if chat_type == "direct" else 2
+            await self.client.send_message(chat_id, body)
+        except PlatformError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - SDK raises plain Exception on ack errors
+            raise PlatformError(
+                f"企微 aibot 媒体发送失败：{str(exc)[:200]}",
+                code="wecom_aibot_media_send_failed",
+            ) from exc
         self.status = {**self.status, "replies": self.status.get("replies", 0) + 1}
 
     async def start(self) -> None:
@@ -781,7 +886,10 @@ class RunnerManager:
             runner = DingTalkRunner(self.settings, self.db, self.adapters, self.bus, owner_id)
             await runner.start()
             self.runners.append(runner)
-        if self.settings.wecom_enabled:
+        if self.settings.wecom_enabled and not self.settings.wecom_personal_enabled:
+            # Personal mode speaks for the operator over the same conversations
+            # the aibot can see; running both would surface one group twice,
+            # under two different chat ids.
             runner = WeComRunner(self.settings, self.db, self.adapters, self.bus, owner_id)
             await runner.start()
             self.runners.append(runner)
@@ -811,4 +919,13 @@ class RunnerManager:
         }
         for runner in self.runners:
             result[runner.platform] = runner.status
+        if self.settings.wecom_personal_enabled and "wecom" not in {
+            runner.platform for runner in self.runners
+        }:
+            # Without this the UI keeps saying "等待登录/启动" for WeCom while
+            # the personal mirror is the one actually carrying the channel.
+            result["wecom"] = {
+                "state": "personal",
+                "detail": "由本人身份通道接管（aibot 未启动）",
+            }
         return result

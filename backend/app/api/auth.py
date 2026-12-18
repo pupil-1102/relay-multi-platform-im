@@ -9,7 +9,15 @@ from sqlalchemy import select
 
 from ..deps import CurrentUser, SessionDep, SettingsDep
 from ..models import PlatformAccount
-from ..schemas import LoginRequest, PasswordRequest, RegisterRequest, SendRequest  # noqa: F401
+from ..platform.base import PlatformError
+from ..schemas import (
+    DingTalkQrCallbackRequest,
+    DwsFlowRequest,
+    LoginRequest,
+    PasswordRequest,
+    RegisterRequest,
+    SendRequest,  # noqa: F401
+)
 from ..services.auth import (
     AuthError,
     authenticate_user,
@@ -24,6 +32,7 @@ from ..services.auth import (
     set_user_password,
     user_auth_payload,
 )
+from ..services.dws_auth import DwsAuthManager
 from ..services.auth import clear_session_cookie
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 OAUTH_NEXT_COOKIE = "relay_oauth_next"
@@ -45,10 +54,21 @@ def _error_redirect(next_url: str, message: str) -> RedirectResponse:
 
 @router.get("/config")
 async def auth_config(settings: SettingsDep) -> dict:
+    # Demo credentials are optional and come from the deployment's .env, never
+    # from the repository. Only advertise them when demo mode is on.
+    show_hint = bool(settings.demo_mode and settings.demo_login_password)
     return {
         "demo_mode": settings.demo_mode,
         "dev_login": settings.dev_login,
         "allow_registration": settings.allow_registration,
+        "demo_login": (
+            {
+                "email": settings.demo_login_email,
+                "password": settings.demo_login_password,
+            }
+            if show_hint
+            else None
+        ),
         "configured": {
             "feishu": bool(settings.feishu_app_id and settings.feishu_app_secret),
             "dingtalk": bool(settings.dingtalk_client_id and settings.dingtalk_client_secret),
@@ -66,6 +86,23 @@ async def _start_channels(request: Request, user_id: str, settings: Settings) ->
         await request.app.state.runners.start(user_id)
     except Exception:  # noqa: BLE001
         logger.debug("channel start after login failed", exc_info=True)
+
+
+async def _backfill_after_bind(session) -> None:
+    """Repair historical attribution after an OAuth login bound an identity.
+
+    Login is the main way a PlatformAccount appears, and messages ingested
+    before the binding kept ``sender_user_id = NULL``. The same repair also
+    runs inside ``services.auth._upsert_identity``; this call is a safety net
+    for any future login path that bypasses it. Best effort: a failure must
+    neither turn a successful login into an error nor expire the caller's
+    ``user`` / ``linked`` ORM instances (reviewer T1: a plain rollback would
+    make the following ``user.id`` / ``linked.id`` reads raise
+    MissingGreenlet). The shared helper uses a savepoint and logs.
+    """
+    from ..services.people import backfill_all_sender_attribution_best_effort
+
+    await backfill_all_sender_attribution_best_effort(session, context="oauth login")
 
 
 @router.post("/register")
@@ -255,6 +292,7 @@ async def oauth_callback(
     except Exception as exc:  # noqa: BLE001
         logger.exception("OAuth callback crashed for %s", platform)
         return _error_redirect(next_url, f"登录失败: {exc}")
+    await _backfill_after_bind(session)
     response = RedirectResponse(next_url)
     response.delete_cookie(OAUTH_NEXT_COOKIE, path="/")
     set_session_cookie(response, user.id, settings)
@@ -265,3 +303,146 @@ async def oauth_callback(
         except Exception:  # noqa: BLE001
             pass
     return response
+
+
+# --- DingTalk QR login (embedded DTFrameLogin) -------------------------------
+#
+# The official SDK renders the QR inside an iframe on login.dingtalk.com and
+# postMessages the authCode back to THIS page, so the desktop session is built
+# here — a phone browser never receives the callback.
+
+
+@router.get("/dingtalk/qr-start")
+async def dingtalk_qr_start(
+    session: SessionDep,
+    settings: SettingsDep,
+) -> dict:
+    """Everything the front-end needs to call ``window.DTFrameLogin``.
+
+    Deliberately does NOT require a signed-in Relay user: this IS the first
+    login entry, exactly like the redirect flow's ``oauth_start`` (whose
+    signature carries no ``CurrentUser``). A 401 here would make QR login
+    useless for a new user.
+    """
+    if not (settings.dingtalk_client_id and settings.dingtalk_client_secret):
+        raise HTTPException(status_code=400, detail="钉钉 OAuth 未配置，请先填写环境变量")
+    redirect_uri = settings.dingtalk_redirect_uri
+    state = await create_oauth_state(session, "dingtalk", redirect_uri)
+    # Same parameters as ``authorize_url`` for dingtalk (auth.py:227-238), so
+    # the embedded flow and the redirect flow stay in sync.
+    return {
+        "state": state,
+        "redirect_uri": redirect_uri,
+        "client_id": settings.dingtalk_client_id,
+        "scope": "openid",
+        "response_type": "code",
+        "prompt": "consent",
+    }
+
+
+@router.post("/dingtalk/qr-callback")
+async def dingtalk_qr_callback(
+    body: DingTalkQrCallbackRequest,
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> JSONResponse:
+    """Exchange the authCode from ``DTFrameLogin`` for a Relay session.
+
+    Also open to a signed-out visitor — it is the step that creates the
+    session. The signed-in case links the identity to the current user via
+    ``link_user_id``; the signed-out case passes ``None`` and lets
+    ``_upsert_identity`` reuse an existing user by email / single-operator
+    rule, or create one.
+
+    POST on purpose: the authCode is a credential and must not appear in a URL
+    query (browser history, Referer, access logs). Nothing here is logged.
+    Opening this endpoint does NOT relax the ``state`` check.
+    """
+    current_user = await get_user_from_request(request)
+    try:
+        await consume_oauth_state(session, body.state, "dingtalk")
+        linked = await exchange_oauth_code(
+            session,
+            settings,
+            "dingtalk",
+            body.auth_code,
+            link_user_id=current_user.id if current_user else None,
+        )
+    except AuthError as exc:
+        # The message is the operator-facing reason; it never contains the code.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("DingTalk QR callback failed: %s", exc.__class__.__name__)
+        raise HTTPException(status_code=502, detail=f"钉钉扫码登录失败：{exc}") from exc
+    await _backfill_after_bind(session)
+    response = JSONResponse(await user_auth_payload(session, linked, settings))
+    set_session_cookie(response, linked.id, settings)
+    await _start_channels(request, linked.id, settings)
+    return response
+
+
+# --- dws authorization (device flow rendered by Relay) ------------------------
+
+
+def _dws_manager(request: Request, settings: SettingsDep) -> DwsAuthManager:
+    manager = getattr(request.app.state, "dws_auth", None)
+    if manager is None:
+        manager = DwsAuthManager(settings)
+        request.app.state.dws_auth = manager
+    return manager
+
+
+def _flow_payload(flow) -> dict:
+    return {
+        "state": flow.state,
+        "detail": flow.detail,
+        "profile": flow.profile,
+        "expires_in": flow.remaining_seconds(),
+        "poll_interval": flow.poll_interval,
+    }
+
+
+@router.post("/dingtalk/dws/start")
+async def dws_flow_start(request: Request, user: CurrentUser, settings: SettingsDep) -> dict:
+    """Start a dws device flow and return its QR code."""
+    manager = _dws_manager(request, settings)
+    try:
+        flow = await manager.start(user.id)
+    except PlatformError as exc:
+        status_code = 409 if exc.code == "dws_flow_already_running" else 400
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
+    return {
+        "flow_id": flow.flow_id,
+        "qr_svg": flow.qr_svg,
+        "expires_in": flow.expires_in,
+        "poll_interval": flow.poll_interval,
+        # The user_code rides inside the QR URL only; never sent on its own.
+        "user_code_hint": None,
+    }
+
+
+@router.get("/dingtalk/dws/status")
+async def dws_flow_status(
+    flow_id: str, request: Request, user: CurrentUser, settings: SettingsDep
+) -> dict:
+    manager = _dws_manager(request, settings)
+    try:
+        flow = await manager.status(user.id, flow_id)
+    except PlatformError as exc:
+        status_code = 404 if exc.code == "dws_flow_not_found" else 400
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
+    return _flow_payload(flow)
+
+
+@router.post("/dingtalk/dws/cancel")
+async def dws_flow_cancel(
+    body: DwsFlowRequest, request: Request, user: CurrentUser, settings: SettingsDep
+) -> dict:
+    manager = _dws_manager(request, settings)
+    try:
+        await manager.cancel(user.id, body.flow_id)
+    except PlatformError as exc:
+        status_code = 404 if exc.code == "dws_flow_not_found" else 400
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
+    return {"ok": True}

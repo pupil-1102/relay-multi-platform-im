@@ -22,6 +22,17 @@ def _handle(contact: dict, platform: str) -> str:
     return next(entry["handle"] for entry in contact["platforms"] if entry["platform"] == platform)
 
 
+def _stub_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inject the module-level dws profile resolver (contract I-2)."""
+
+    async def _fake_resolve(settings, user_id):  # noqa: ANN001
+        return f"dingTestCorp0000000000000000000000:{user_id}"
+
+    monkeypatch.setattr(
+        "backend.app.platform.dingtalk.resolve_dws_profile", _fake_resolve
+    )
+
+
 @pytest.mark.asyncio
 async def test_wecom_start_creates_visible_conversation(auth_client: httpx.AsyncClient, app):
     """WeCom only returns a msgid; the peer userid must become the chat key."""
@@ -80,10 +91,11 @@ async def test_feishu_start_with_external_open_id(auth_client: httpx.AsyncClient
 async def test_dingtalk_start_without_cid_fails_before_sending(
     auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    async def no_chat(settings, name):  # noqa: ANN001
+    async def no_chat(settings, name, *, profile):  # noqa: ANN001
         return ""
 
     monkeypatch.setattr(contacts_service, "resolve_dingtalk_conversation", no_chat)
+    _stub_profile(monkeypatch)
     contact = await _contact(auth_client, "dingtalk", "周予安")
     before = len((await auth_client.get("/api/messages")).json()["items"])
 
@@ -107,10 +119,11 @@ async def test_dingtalk_start_without_cid_fails_before_sending(
 async def test_dingtalk_start_surfaces_dws_errors(
     auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    async def boom(settings, name):  # noqa: ANN001
+    async def boom(settings, name, *, profile):  # noqa: ANN001
         raise PlatformError("DWS 通讯录查询失败: dws 未登录", code="dingtalk_dws_contacts")
 
     monkeypatch.setattr(contacts_service, "resolve_dingtalk_conversation", boom)
+    _stub_profile(monkeypatch)
     contact = await _contact(auth_client, "dingtalk", "周予安")
 
     response = await auth_client.post(
@@ -130,11 +143,15 @@ async def test_dingtalk_start_surfaces_dws_errors(
 async def test_dingtalk_start_with_resolved_cid(
     auth_client: httpx.AsyncClient, app, monkeypatch: pytest.MonkeyPatch
 ):
-    async def cid(settings, name):  # noqa: ANN001
+    seen: dict[str, str] = {}
+
+    async def cid(settings, name, *, profile):  # noqa: ANN001
         assert name == "周予安"
+        seen["profile"] = profile
         return "cid_test_conversation_001"
 
     monkeypatch.setattr(contacts_service, "resolve_dingtalk_conversation", cid)
+    _stub_profile(monkeypatch)
     contact = await _contact(auth_client, "dingtalk", "周予安")
 
     response = await auth_client.post(
@@ -149,6 +166,8 @@ async def test_dingtalk_start_with_resolved_cid(
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["message"]["platform_chat_id"] == "cid_test_conversation_001"
+    # The conversation list is read under the CALLER's own profile.
+    assert ":" in seen.get("profile", ""), "resolution must be profile-scoped"
 
     dingtalk = app.state.adapters.get("dingtalk")
     assert dingtalk.outbox[-1]["to"] == "cid_test_conversation_001"

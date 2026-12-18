@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import Settings
 from ..db import utcnow
 from ..models import (
+    ConversationRead,
     Direction,
     FileRecord,
     FileStatus,
@@ -31,6 +33,8 @@ from .files import save_bytes
 from .payloads import file_payload, message_payload
 from .sync import from_platform_status
 from .tasks import build_task_payload, sync_task_from_platform
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -120,10 +124,35 @@ async def ingest_message(
         raw_json=json.dumps(data.raw, ensure_ascii=False, default=str) if data.raw else None,
         platform_created_at=data.platform_created_at,
         created_at=data.platform_created_at or utcnow(),
-        delivery_status="received",
+        # An outbound mirror row is a message *we* sent, not a "received"
+        # delivery event: the front-end used to render a green ✓✓ "received".
+        delivery_status="sent" if data.direction == Direction.OUTBOUND.value else "received",
     )
     session.add(message)
     await session.flush()
+
+    # A new inbound message revives a hidden conversation.
+    #
+    # Hiding is "I am done with this chat", not "mute it forever". Without this,
+    # a hidden conversation that keeps receiving messages stays out of the
+    # sidebar *and* out of the unread count (see ``unread_total``), so the
+    # operator would never learn a reply arrived — a silent message loss from
+    # the user's point of view. Every mainstream IM un-hides on new activity.
+    if (
+        data.direction == Direction.INBOUND.value
+        and message.platform_chat_id
+    ):
+        hidden_row = await session.scalar(
+            select(ConversationRead).where(
+                ConversationRead.owner_id == owner_id,
+                ConversationRead.platform == data.platform,
+                ConversationRead.platform_chat_id == message.platform_chat_id,
+                ConversationRead.hidden.is_(True),
+            )
+        )
+        if hidden_row is not None:
+            hidden_row.hidden = False
+            hidden_row.hidden_at = None
 
     files_out: list[dict[str, Any]] = []
     for attachment in data.attachments:
@@ -146,7 +175,11 @@ async def ingest_message(
                 record.sha256 = digest
                 record.size_bytes = size
                 record.download_status = FileStatus.READY
-            except OSError:
+            except (OSError, ValueError) as exc:
+                # A peer-controlled filename can contain NUL/CRLF/colon.
+                # save_bytes now sanitises it, but keep the guard so no single
+                # poisoned attachment can abort the whole ingest.
+                logger.warning("Failed to store inbound attachment %s: %s", attachment.filename, exc)
                 record.download_status = FileStatus.FAILED
         session.add(record)
         await session.flush()
@@ -154,7 +187,13 @@ async def ingest_message(
 
     await session.commit()
     payload = message_payload(message, files=files_out)
-    await bus.publish("message.created", payload)
+    # Owner-scoped: this row belongs to ``owner_id``'s inbox, and only that
+    # user's browser may be told about it. In multi-user deployments the same
+    # Feishu message is re-ingested into every owner's mirror that can see the
+    # chat; a global broadcast used to show the sender a "new message" toast for
+    # their own outgoing message (the sender's copy arrives as inbound in
+    # another owner's inbox).
+    await bus.publish("message.created", payload, owner_id=owner_id)
     if message.direction == Direction.INBOUND:
         from .auto_reply import maybe_auto_reply
 
@@ -168,7 +207,7 @@ async def ingest_message(
                 message=message,
             )
         except Exception:  # noqa: BLE001 - auto reply must never break ingest
-            pass
+            logger.exception("Auto reply failed for inbound message %s", message.id)
     return message
 
 
@@ -245,7 +284,7 @@ async def ingest_task_event(
         await session.commit()
         await session.refresh(task, ["links"])
         payload = await build_task_payload(session, task)
-        await bus.publish("task.created", payload)
+        await bus.publish("task.created", payload, owner_id=owner_id)
         return {"status": "task_created", "task_id": task.id, "event_id": event_id}
 
     result = await sync_task_from_platform(

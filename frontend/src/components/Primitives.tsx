@@ -3,7 +3,15 @@ import type { Platform, TaskStatus } from "../types";
 import { platformMeta, statusMeta, syncMeta, avatarTone, initials, cn } from "../utils";
 
 export function PlatformBadge({ platform, compact = false }: { platform: Platform; compact?: boolean }) {
-  const meta = platformMeta[platform];
+  // Fall back to a neutral badge when the platform is not in the table. A
+  // string the build does not know (newer backend, legacy row) must render,
+  // not throw: this badge appears in the inbox, tasks, files and person views.
+  const meta = platformMeta[platform] ?? {
+    label: platform || "未知平台",
+    color: "#94a3b8",
+    soft: "#f1f5f9",
+    short: "?",
+  };
   return (
     <span className={cn("platform-badge", compact && "compact")} style={{ color: meta.color, background: meta.soft }}>
       <span className="platform-dot" style={{ background: meta.color }} />
