@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     demo_login_email: str = ""
     demo_login_password: str = ""
     auto_reply_enabled: bool = True
+    # Mirrored messages (Feishu user-token / DingTalk dws / WeCom bridges) are
+    # the normal receive path for 1:1 chats; only backfill older than this many
+    # seconds is refused as an auto-reply trigger. A live message arrives within
+    # roughly one poll interval (30s Feishu / 8s DingTalk) of its platform
+    # timestamp, so 30 minutes separates live inbound from history backfill.
+    auto_reply_mirror_fresh_seconds: int = 1800
     mock_latency_ms: int = 0
     enable_real_channels: bool = False
     # Start user-token mirrors/pollers for every connected account instead of

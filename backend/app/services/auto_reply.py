@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import timedelta
+from datetime import UTC, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -54,6 +54,30 @@ def rule_matches(rule: AutoReplyRule, text: str) -> bool:
         return True
     haystack = text.casefold()
     return any(keyword.casefold() in haystack for keyword in split_keywords(rule.keywords))
+
+
+def _mirror_message_is_fresh(message: Message, window_seconds: int) -> bool:
+    """Whether a mirror-ingested row is a live inbound message.
+
+    The personal mirrors are the only receive path for Feishu 1:1 chats,
+    DingTalk chats and the WeCom bridge, so *all* real peer messages carry
+    ``raw["mirror"]``. What must stay unanswered is history the mirror
+    backfills on its first sync or after an outage (its platform timestamp is
+    old). A live message is ingested within ~one poll interval of the platform
+    timestamp, so a bounded age window separates the two.
+
+    ``platform_created_at`` is required: ``created_at`` falls back to the
+    ingest clock when the platform timestamp was unparseable, and an ingest
+    clock can never prove a row is new.
+    """
+    sent_at = message.platform_created_at
+    if sent_at is None:
+        return False
+    if sent_at.tzinfo is None:
+        sent_at = sent_at.replace(tzinfo=UTC)
+    age = utcnow() - sent_at
+    # Small negative slack: platform clocks can run a little ahead of ours.
+    return -timedelta(minutes=5) <= age <= timedelta(seconds=window_seconds)
 
 
 async def _recent_outbound_with_text(
@@ -171,7 +195,18 @@ async def maybe_auto_reply(
                 raw = parsed
         except (TypeError, ValueError):
             raw = {}
-    if raw.get("mirror") or raw.get("sender_type") in {"app", "bot"}:
+    sender_type = raw.get("sender_type")
+    # Feishu mirrors keep the sender descriptor nested; app/bot authors (the
+    # 账号安全中心 / 审批 style chats) must never be answered as if a person
+    # had asked.
+    sender_raw = raw.get("sender")
+    if isinstance(sender_raw, dict):
+        sender_type = sender_type or sender_raw.get("sender_type")
+    if sender_type in {"app", "bot"}:
+        return None
+    if raw.get("mirror") and not _mirror_message_is_fresh(
+        message, settings.auto_reply_mirror_fresh_seconds
+    ):
         return None
     if message.auto_reply_rule_id or str(message.client_msg_id or "").startswith("auto:"):
         return None
