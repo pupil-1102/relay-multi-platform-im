@@ -28,7 +28,7 @@ from backend.app import config as app_config
 
 ROOT = Path(__file__).resolve().parents[2]
 INI = ROOT / "alembic.ini"
-HEAD = "f5a7c9d1e3b2"
+HEAD = "a7b8c9d0e1f2"
 
 
 def _sha256(path: Path) -> str:

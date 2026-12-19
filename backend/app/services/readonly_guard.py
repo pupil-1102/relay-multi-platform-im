@@ -36,9 +36,9 @@ _BLOCKED: tuple[tuple[str, str], ...] = (
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/dingtalk/dws/start"),   # rebind the dws login
     ("POST", "/api/auth/dingtalk/dws/cancel"),
-    ("POST", "/api/auto-reply/rules"),          # mutate auto-reply rules
-    ("PUT", "/api/auto-reply/rules/"),
-    ("DELETE", "/api/auto-reply/rules/"),
+    # Auto-reply rules (and their attachment upload) are deliberately NOT
+    # blocked: the operator asked for the admin/demo account to be able to
+    # create and edit auto-reply rules instead of being read-only there.
 )
 
 

@@ -111,12 +111,14 @@ def test_legacy_database_is_stamped_to_its_schema_and_upgraded(tmp_path: Path):
         version = list(connection.execute("select version_num from alembic_version"))[0][0]
         email = list(connection.execute("select email from users"))
         task = list(connection.execute("select id, title, due_at from unified_tasks"))
+        read_columns = {row[1] for row in connection.execute("pragma table_info(conversation_reads)")}
     finally:
         connection.close()
 
     assert {"platform_configs", "auto_reply_rules"} <= tables
     assert "password_hash" in user_columns
-    assert version == "f5a7c9d1e3b2"
+    assert version == "a7b8c9d0e1f2"
     assert email == [("legacy@example.com",)], "existing rows must survive the upgrade"
     assert task == [("task1", "旧待办", "2026-12-09 09:00:00")], "existing tasks must survive the upgrade"
     assert {"remind_before_minutes", "remind_at", "reminded_at", "remind_dismissed_at"} <= task_columns
+    assert {"account_isolated", "account_isolated_at", "account_isolation_reason"} <= read_columns

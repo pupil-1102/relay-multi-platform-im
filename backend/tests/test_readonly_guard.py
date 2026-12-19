@@ -33,9 +33,6 @@ def test_blocked_matrix():
         ("POST", "/api/auth/password"),
         ("POST", "/api/auth/logout"),
         ("DELETE", "/api/conversations/abc123"),
-        ("POST", "/api/auto-reply/rules"),
-        ("PUT", "/api/auto-reply/rules/abc"),
-        ("DELETE", "/api/auto-reply/rules/abc"),
         ("POST", "/api/auth/register"),
     ]
     allowed = [
@@ -48,6 +45,11 @@ def test_blocked_matrix():
         ("POST", "/api/conversations/abc123/send"),
         ("POST", "/api/tasks"),
         ("POST", "/api/auth/login"),
+        # The admin/demo account may create and edit auto-reply rules.
+        ("POST", "/api/auto-reply/rules"),
+        ("PUT", "/api/auto-reply/rules/abc"),
+        ("DELETE", "/api/auto-reply/rules/abc"),
+        ("POST", "/api/auto-reply/assets"),
     ]
     for method, path in blocked:
         assert _is_blocked(method, path) is True, f"{method} {path} should be blocked"
@@ -136,6 +138,45 @@ async def test_owner_account_is_never_restricted(guarded_app):
         assert r.status_code != 403, r.text
     finally:
         await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_judge_can_edit_auto_reply_rules(guarded_app):
+    """The admin/demo account keeps create/edit/delete over auto-reply rules."""
+    judge = await _login(guarded_app, JUDGE)
+    try:
+        created = await judge.post(
+            "/api/auto-reply/rules",
+            json={
+                "name": "评审可编辑规则",
+                "platform": "feishu",
+                "match_type": "keyword",
+                "keywords": "你好",
+                "reply_text": "收到",
+                "enabled": True,
+            },
+        )
+        assert created.status_code == 201, created.text
+        rule_id = created.json()["id"]
+
+        updated = await judge.put(
+            f"/api/auto-reply/rules/{rule_id}",
+            json={
+                "name": "评审改过的规则",
+                "platform": "feishu",
+                "match_type": "any",
+                "keywords": "",
+                "reply_text": "改好了",
+                "enabled": False,
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["name"] == "评审改过的规则"
+
+        deleted = await judge.delete(f"/api/auto-reply/rules/{rule_id}")
+        assert deleted.status_code == 200, deleted.text
+    finally:
+        await judge.aclose()
 
 
 @pytest.mark.asyncio

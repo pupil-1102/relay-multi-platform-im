@@ -305,6 +305,17 @@ class ConversationRead(Base):
     # (and search still finds them). Deleting is a separate, physical operation.
     hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     hidden_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # Account isolation: the conversation belongs to a previous platform app
+    # (e.g. the old Feishu app's p2p chats). Messages are kept, but the
+    # conversation is left out of the sidebar, unread count and search until
+    # the current app can actually see the chat again. Distinct from ``hidden``
+    # (a user's deliberate choice) so the user's own hiding is never undone by
+    # an isolation pass and vice versa.
+    account_isolated: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    account_isolated_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    account_isolation_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class PlatformConfig(Base):

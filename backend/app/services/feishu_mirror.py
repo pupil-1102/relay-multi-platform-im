@@ -18,6 +18,7 @@ from ..platform.base import PlatformError
 from ..platform.feishu import message_type_label, normalize_feishu_chat_type
 from ..platform.registry import AdapterRegistry
 from .accounts import context_for_user
+from .conversation_isolation import reconcile_feishu_conversations
 from .emoji import normalize_feishu_emoji
 from .events import EventBus
 from .feishu_quota import is_quota_error, quota_guard, quota_reset_at
@@ -376,6 +377,32 @@ class FeishuUserMirror:
         if not chats:
             self.status = {**self.status, "detail": "未取到个人会话列表（需要 im:chat:readonly / search:message）"}
             return
+        # Account isolation: chats the *current* app cannot see are left over
+        # from a previous Feishu app (open_ids are app-scoped, so they are
+        # unreachable). Mark them isolated so the sidebar/unread/search stop
+        # offering dead rows; every message/file/task stays in the DB.
+        try:
+            async with self.db.session() as session:
+                visible = {
+                    str(chat.get("chat_id") or "")
+                    for chat in chats
+                    if str(chat.get("chat_id") or "")
+                }
+                summary = await reconcile_feishu_conversations(
+                    session,
+                    owner_id=self._owner_id,
+                    visible_chat_ids=visible,
+                    app_id=app_id,
+                )
+            if summary.get("isolated") or summary.get("revived"):
+                logger.info(
+                    "Feishu conversation isolation: isolated=%s revived=%s visible=%s",
+                    summary.get("isolated"),
+                    summary.get("revived"),
+                    summary.get("visible"),
+                )
+        except Exception as exc:  # noqa: BLE001 - isolation is best effort
+            logger.warning("Feishu conversation isolation failed: %s", exc)
         now = time.monotonic()
         base = self._base_interval()
         idle_cap = self._idle_interval()

@@ -153,6 +153,21 @@ async def ingest_message(
         if hidden_row is not None:
             hidden_row.hidden = False
             hidden_row.hidden_at = None
+        # A chat that is receiving live messages is by definition reachable by
+        # the current app: clear any previous-app isolation so the conversation
+        # (and this new message) is visible again.
+        isolated_row = await session.scalar(
+            select(ConversationRead).where(
+                ConversationRead.owner_id == owner_id,
+                ConversationRead.platform == data.platform,
+                ConversationRead.platform_chat_id == message.platform_chat_id,
+                ConversationRead.account_isolated.is_(True),
+            )
+        )
+        if isolated_row is not None:
+            isolated_row.account_isolated = False
+            isolated_row.account_isolated_at = None
+            isolated_row.account_isolation_reason = None
 
     files_out: list[dict[str, Any]] = []
     for attachment in data.attachments:

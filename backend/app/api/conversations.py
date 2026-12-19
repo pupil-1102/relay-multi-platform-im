@@ -337,11 +337,18 @@ async def unread_total(session, owner_id: str) -> int:
     hidden = {
         (row.platform, row.platform_chat_id) for row in reads if row.hidden
     }
+    # Isolated (old platform app) conversations are equally unreachable and
+    # therefore must not inflate the header badge or the comment says a counter
+    # the operator can never clear.
+    isolated = {
+        (row.platform, row.platform_chat_id) for row in reads if row.account_isolated
+    }
     return sum(
         1
         for message in messages
         if message.platform_chat_id
         and (message.platform, message.platform_chat_id) not in hidden
+        and (message.platform, message.platform_chat_id) not in isolated
         and (
             (read_map.get((message.platform, message.platform_chat_id)) is None)
             or message.created_at > read_map[(message.platform, message.platform_chat_id)]
@@ -384,6 +391,11 @@ async def list_conversations(
     reads = await _hidden_chat_map(session, user.id)
     read_map = {key: row.last_read_at for key, row in reads.items()}
     hidden_chats = {key for key, row in reads.items() if row.hidden}
+    # Conversations left over from a previous platform app cannot be reached
+    # with the current credentials, so they are always left out of the list
+    # (browse, search and the hidden toggle alike). Their messages stay in the
+    # database and remain readable by direct id.
+    isolated_chats = {key for key, row in reads.items() if row.account_isolated}
     # Search must find hidden conversations, so only the "browse" path filters.
     show_hidden = bool(q) or include_hidden
 
@@ -394,6 +406,8 @@ async def list_conversations(
 
     items = []
     for (item_platform, chat_id), rows in grouped.items():
+        if (item_platform, chat_id) in isolated_chats:
+            continue
         is_hidden = (item_platform, chat_id) in hidden_chats
         if is_hidden and not show_hidden:
             continue

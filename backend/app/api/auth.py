@@ -55,8 +55,10 @@ def _error_redirect(next_url: str, message: str) -> RedirectResponse:
 @router.get("/config")
 async def auth_config(settings: SettingsDep) -> dict:
     # Demo credentials are optional and come from the deployment's .env, never
-    # from the repository. Only advertise them when demo mode is on.
-    show_hint = bool(settings.demo_mode and settings.demo_login_password)
+    # from the repository. They are shown whenever a deployment provides them
+    # (a production deployment runs with demo_mode=false and still wants the
+    # reviewer login hint).
+    show_hint = bool(settings.demo_login_password)
     return {
         "demo_mode": settings.demo_mode,
         "dev_login": settings.dev_login,
