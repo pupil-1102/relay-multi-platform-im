@@ -119,7 +119,7 @@ async def test_judge_is_read_only_but_can_browse(guarded_app):
             "/api/platforms/feishu/config", json={"enabled": False, "values": {}}
         )
         assert r.status_code == 403, r.text
-        assert "只读" in r.json()["detail"]
+        assert "受限评审" in r.json()["detail"]
 
         r = await judge.delete("/api/auth/accounts/feishu")
         assert r.status_code == 403, r.text

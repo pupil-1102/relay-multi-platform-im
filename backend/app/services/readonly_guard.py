@@ -97,6 +97,6 @@ class ReadonlyGuardMiddleware(BaseHTTPMiddleware):
         return JSONResponse(
             status_code=403,
             content={
-                "detail": "演示账号为只读模式：可以浏览和收发消息，但不能修改平台配置、解绑身份或删除数据。"
+                "detail": "演示账号处于受限评审演示模式：可以浏览、收发消息并创建待办，但不能修改平台配置、解绑身份或删除数据。"
             },
         )
