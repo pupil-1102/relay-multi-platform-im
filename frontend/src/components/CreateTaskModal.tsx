@@ -60,7 +60,6 @@ export function CreateTaskModal({
   const [due, setDue] = useState(prefill?.due_at ? toLocalInput(prefill.due_at) : "");
   // 提前量默认 30 分钟（用户需求）。只有填了截止时间才有意义，所以没填时选择器禁用。
   const [remindBefore, setRemindBefore] = useState<string>(String(DEFAULT_REMIND_BEFORE_MINUTES));
-  const [syncPlatform, setSyncPlatform] = useState(message.platform !== "wecom");
   const [busy, setBusy] = useState(false);
   const hasDue = Boolean(due);
 
@@ -86,9 +85,21 @@ export function CreateTaskModal({
         assignee_id: assigneeId || undefined,
         due_at: due ? new Date(due).toISOString() : undefined,
         remind_before_minutes: remindBeforeMinutes,
-        sync_platform: syncPlatform,
+        // 飞书/钉钉：创建待办的同时一定在原平台也建一条（后端不再视为可选项）；
+        // 企微服务端没有建待办接口，由后端按平台能力记为本地待办。
       });
-      toast.push(response.created ? "待办已创建" : "该消息已关联待办", "success");
+      if (response.created) {
+        const links = response.task.links || [];
+        if (links.length > 0) {
+          toast.push(`待办已创建，并已同步到${platformMetaOf(links[0].platform as Message["platform"]).label}`, "success");
+        } else if (response.task.sync_state === "failed") {
+          toast.push(`待办已创建，但同步到原平台失败：${response.task.sync_error || "未知错误"}`, "error");
+        } else {
+          toast.push("待办已创建（仅本地）", "success");
+        }
+      } else {
+        toast.push("该消息已关联待办", "success");
+      }
       onCreated(response.task);
       onClose();
     } catch (error) {
@@ -216,17 +227,11 @@ export function CreateTaskModal({
         </p>
       )}
 
-      <label className="checkbox-row">
-        <input
-          type="checkbox"
-          checked={syncPlatform}
-          onChange={(event) => setSyncPlatform(event.target.checked)}
-        />
-        <span>
-          同时在 {platformMetaOf(message.platform).label} 创建任务
-          {message.platform === "wecom" && "（企微需在客户端 JS-SDK 创建，服务端会先建本地待办）"}
-        </span>
-      </label>
+      <p className="field-hint task-sync-note">
+        {message.platform === "wecom"
+          ? "企微服务端没有创建待办接口：先创建本地待办，再在企微客户端创建并回传 todo_id。"
+          : `创建后会在${platformMetaOf(message.platform).label}里同时建一条待办，并保持状态同步。`}
+      </p>
 
       {message.platform === "wecom" && (
         <p className="field-hint">

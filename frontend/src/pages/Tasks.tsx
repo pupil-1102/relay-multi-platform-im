@@ -43,6 +43,7 @@ export function TasksPage() {
   const [wecomLinkOpen, setWecomLinkOpen] = useState(false);
   const [todoId, setTodoId] = useState("");
   const [linking, setLinking] = useState(false);
+  const [syncing, setSyncing] = useState(false);
 
   const tasksQuery = useQuery({
     queryKey: ["tasks", status, platform, q],
@@ -85,6 +86,25 @@ export function TasksPage() {
     }
     await queryClient.invalidateQueries({ queryKey: ["tasks"] });
     await queryClient.invalidateQueries({ queryKey: ["overview"] });
+  };
+
+  const syncToPlatform = async () => {
+    if (!selected) return;
+    setSyncing(true);
+    try {
+      const task = await api.syncTask(selected.id);
+      await refresh(task);
+      const linked = task.links.some((link) => link.platform === task.source_platform);
+      if (linked) {
+        toast.push("已回传到原平台", "success");
+      } else {
+        toast.push(task.sync_error || "回传失败", "error");
+      }
+    } catch (error) {
+      toast.push(error instanceof Error ? error.message : "回传失败", "error");
+    } finally {
+      setSyncing(false);
+    }
   };
 
   const linkWecom = async () => {
@@ -296,6 +316,19 @@ export function TasksPage() {
                     </button>
                   </div>
                 )}
+                {(selected.source_platform === "feishu" || selected.source_platform === "dingtalk") &&
+                  !selected.links.some((link) => link.platform === selected.source_platform) && (
+                    <div className="wecom-link-actions">
+                      <button
+                        className="button primary"
+                        disabled={syncing}
+                        onClick={() => void syncToPlatform()}
+                      >
+                        {syncing ? <Loader2 size={14} className="spin" /> : null}
+                        回传到{platformMeta[selected.source_platform].label}
+                      </button>
+                    </div>
+                  )}
               </div>
 
               {selected.source_message && (

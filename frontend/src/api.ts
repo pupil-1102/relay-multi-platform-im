@@ -262,6 +262,9 @@ export const api = {
     return request<TaskList>(`/api/tasks?${query.toString()}`);
   },
   task: (id: string) => request<Task>(`/api/tasks/${id}`),
+  /** 把仅本地的待办补传到原平台（飞书/钉钉），返回更新后的任务。 */
+  syncTask: (id: string) =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}/sync`, { method: "POST" }),
   /**
    * 到期提醒轮询。后端口径：status=open 且 remind_at <= now 且 reminded_at /
    * remind_dismissed_at 均为 NULL。**GET 无副作用**（不会写 reminded_at），

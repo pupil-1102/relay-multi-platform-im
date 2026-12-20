@@ -37,6 +37,11 @@ from .sync import consume_token, is_echo, prepare_write, to_platform_status
 
 _locks: dict[str, asyncio.Lock] = {}
 
+# Platforms whose adapter can create a real todo server-side. A task created
+# from one of these platforms must always exist there too (product requirement:
+# "创建待办的同时飞书钉钉里也要相对应创建好待办"), so syncing is not optional.
+PLATFORMS_WITH_SERVER_TODO = frozenset({"feishu", "dingtalk"})
+
 
 def task_lock(task_id: str) -> asyncio.Lock:
     lock = _locks.get(task_id)
@@ -92,6 +97,97 @@ async def list_task_payloads(session: AsyncSession, owner_id: str, *, status: st
     return [await build_task_payload(session, task) for task in tasks]
 
 
+async def push_task_to_platform(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    adapters: AdapterRegistry,
+    user: User,
+    task: Task,
+) -> None:
+    """Create the platform-side todo for a task and record its TaskLink.
+
+    Shared by task creation (``create_task_from_message``) and the explicit
+    "回传到平台" retry route: a task whose source platform is Feishu/DingTalk
+    must exist there too. Errors are recorded on ``task.sync_state`` /
+    ``task.sync_error`` instead of raised, so a platform outage never loses
+    the local task. Never duplicates a link that already exists.
+    """
+    platform = task.source_platform or ""
+    if platform not in PLATFORMS_WITH_SERVER_TODO:
+        task.sync_state = SyncState.LOCAL
+        task.sync_error = (
+            "该平台不支持服务端创建待办；请在平台客户端完成创建后回传 ID。"
+        )
+        return
+    adapter = adapters.get(platform)
+    if not adapter.supports_task_creation:
+        task.sync_state = SyncState.LOCAL
+        task.sync_error = (
+            "该平台不支持服务端创建待办；请在平台客户端完成创建后回传 ID。"
+        )
+        return
+    existing = await session.scalar(
+        select(TaskLink).where(
+            TaskLink.task_id == task.id,
+            TaskLink.platform == platform,
+            TaskLink.link_state == LinkState.ACTIVE,
+        )
+    )
+    if existing is not None:
+        task.sync_state = SyncState.SYNCED
+        task.sync_error = None
+        return
+    try:
+        account: AccountContext = await context_for_user(
+            session, user.id, platform, settings
+        )
+    except PlatformError as exc:
+        task.sync_state = SyncState.FAILED
+        task.sync_error = exc.message
+        return
+    assignee_ctx: AccountContext = account
+    if task.assignee_id and task.assignee_id != user.id:
+        assignee_account = await get_account(session, task.assignee_id, platform)
+        if assignee_account is None:
+            task.sync_state = SyncState.LOCAL
+            task.sync_error = "负责人未绑定该平台账号，已创建本地待办。"
+            return
+        from .tokens import ensure_fresh_account
+
+        assignee_ctx = await ensure_fresh_account(session, assignee_account, settings)
+    draft = TaskDraft(
+        unified_id=task.id,
+        title=task.title,
+        description=task.description,
+        due_at=task.due_at,
+        assignee_platform_id=assignee_ctx.platform_user_id,
+        owner_platform_id=account.platform_user_id,
+    )
+    try:
+        ref = await platform_gate.once(
+            platform, lambda: adapter.create_task(account, draft, assignee_ctx)
+        )
+        session.add(
+            TaskLink(
+                task_id=task.id,
+                platform=platform,
+                platform_task_id=ref.platform_task_id,
+                platform_status="open",
+                last_synced_at=utcnow(),
+                meta_json=json.dumps(ref.meta, ensure_ascii=False, default=str),
+            )
+        )
+        task.sync_state = SyncState.SYNCED
+        task.sync_error = None
+    except CapabilityError as exc:
+        task.sync_state = SyncState.LOCAL
+        task.sync_error = exc.message
+    except PlatformError as exc:
+        task.sync_state = SyncState.FAILED
+        task.sync_error = exc.message
+
+
 async def create_task_from_message(
     session: AsyncSession,
     *,
@@ -142,62 +238,12 @@ async def create_task_from_message(
     message.task_id = task.id
     await session.flush()
 
-    if sync_platform:
-        adapter = adapters.get(message.platform)
-        if not adapter.supports_task_creation:
-            task.sync_state = SyncState.LOCAL
-            task.sync_error = "该平台不支持服务端创建待办；请在平台客户端完成创建后回传 ID。"
-        else:
-            account: AccountContext | None = None
-            try:
-                account = await context_for_user(session, user.id, message.platform, settings)
-            except PlatformError as exc:
-                task.sync_state = SyncState.FAILED
-                task.sync_error = exc.message
-            if account is not None:
-                assignee_ctx: AccountContext | None = account
-                if task.assignee_id and task.assignee_id != user.id:
-                    assignee_account = await get_account(session, task.assignee_id, message.platform)
-                    if assignee_account is None:
-                        task.sync_state = SyncState.LOCAL
-                        task.sync_error = "负责人未绑定该平台账号，已创建本地待办。"
-                        assignee_ctx = None
-                    else:
-                        from .tokens import ensure_fresh_account
-
-                        assignee_ctx = await ensure_fresh_account(session, assignee_account, settings)
-
-                if assignee_ctx is not None:
-                    draft = TaskDraft(
-                        unified_id=task.id,
-                        title=task.title,
-                        description=task.description,
-                        due_at=task.due_at,
-                        assignee_platform_id=assignee_ctx.platform_user_id,
-                        owner_platform_id=account.platform_user_id,
-                    )
-                    try:
-                        ref = await platform_gate.once(
-                            message.platform, lambda: adapter.create_task(account, draft, assignee_ctx)
-                        )
-                        session.add(
-                            TaskLink(
-                                task_id=task.id,
-                                platform=message.platform,
-                                platform_task_id=ref.platform_task_id,
-                                platform_status="open",
-                                last_synced_at=utcnow(),
-                                meta_json=json.dumps(ref.meta, ensure_ascii=False, default=str),
-                            )
-                        )
-                        task.sync_state = SyncState.SYNCED
-                        task.sync_error = None
-                    except CapabilityError as exc:
-                        task.sync_state = SyncState.LOCAL
-                        task.sync_error = exc.message
-                    except PlatformError as exc:
-                        task.sync_state = SyncState.FAILED
-                        task.sync_error = exc.message
+    if sync_platform or message.platform in PLATFORMS_WITH_SERVER_TODO:
+        # Feishu/DingTalk always get a real platform todo: "创建待办的同时
+        # 飞书钉钉里也要相对应创建好待办" is not an opt-out.
+        await push_task_to_platform(
+            session, settings=settings, adapters=adapters, user=user, task=task
+        )
 
     await session.commit()
     await session.refresh(task)

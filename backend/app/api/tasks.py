@@ -29,6 +29,7 @@ from ..services.tasks import (
     get_task,
     list_task_payloads,
     perform_task_action,
+    push_task_to_platform,
 )
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
@@ -249,6 +250,39 @@ async def task_action(
         },
         "task": await build_task_payload(session, fresh),
     }
+
+
+@router.post("/{task_id}/sync")
+async def sync_task_to_platform(
+    task_id: str,
+    session: SessionDep,
+    user: CurrentUser,
+    settings: SettingsDep,
+    adapters: AdaptersDep,
+    bus: BusDep,
+) -> dict[str, Any]:
+    """Push a task that exists only locally to its source platform.
+
+    New tasks are always created on Feishu/DingTalk when the source supports
+    server-side todo creation. This route exists for legacy local-only tasks
+    (or a retry after a failed push) so the operator can send one without
+    creating it again in Relay.
+    """
+    task = await get_task(session, task_id, user.id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="待办不存在")
+    await push_task_to_platform(
+        session, settings=settings, adapters=adapters, user=user, task=task
+    )
+    await session.commit()
+    fresh = await get_task(session, task.id, user.id)
+    assert fresh is not None
+    # A link added in this session is committed but the cached relationship may
+    # still be stale; refresh it so the response carries the new TaskLink.
+    await session.refresh(fresh, ["links"])
+    payload = await build_task_payload(session, fresh)
+    await bus.publish("task.updated", payload, owner_id=fresh.owner_id)
+    return payload
 
 
 @router.post("/{task_id}/wecom-link")
